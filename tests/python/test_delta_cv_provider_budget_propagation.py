@@ -30,6 +30,7 @@ _OLD_FIXED_CAP = {
     "mp2_factors_fwd": 1024 * _MIB,
     "mp2_factors_rev": 1024 * _MIB,
     "cphf_matvec": 1024 * _MIB,
+    "cphf_solve": 1024 * _MIB,
     "mp2_pairs": 2560 * _MIB,
     "jk_mo_fock_fwd": 2800 * _MIB,
     "jk_fock_pullback": 2800 * _MIB,
@@ -82,6 +83,16 @@ _LAYOUT = {
         },
     ),
     "cphf_matvec": (6, lambda d: {6: (d[1] - d[2], d[2]), 7: (d[1] - d[3], d[3])}),
+    "cphf_solve": (
+        7,
+        lambda d: {
+            5: (
+                (d[1] - d[2]) * d[2]
+                + (0 if d[4] else (d[1] - d[3]) * d[3]),
+            ),
+            6: (24,),
+        },
+    ),
     "nuclear_source_weights": (
         6,
         lambda d: {
@@ -111,7 +122,9 @@ class _FakeKernel:
         n_int, layout = _LAYOUT[self.key]
         dims = [int(a) for a in args[:n_int]]
         budget = int(args[n_int])
-        pointers = args[n_int + 1 :]
+        # cphf_solve has two leading FP64 tolerances (rtol, gap_floor) after budget.
+        ptr_start = n_int + 3 if self.key == "cphf_solve" else n_int + 1
+        pointers = args[ptr_start:]
         self.library.calls.append((self.key, budget))
         cap = budget if budget > 0 else _OLD_FIXED_CAP[self.key]
         if self.library.required_bytes > cap:
@@ -125,6 +138,9 @@ class _FakeKernel:
         elif self.key == "jk_mo_fock_fwd":
             n = dims[1]
             np.ctypeslib.as_array(pointers[7], shape=(n, n))[...] = np.diag(_EPS)
+        elif self.key == "cphf_solve":
+            rec = np.ctypeslib.as_array(pointers[6], shape=(24,))
+            rec[1] = 1.0  # istop = residual
         return 0
 
 
@@ -316,7 +332,7 @@ _FORCE_KERNELS = {
     "mp2_factors_rev",
     "jk_mo_fock_fwd",
     "jk_fock_pullback",
-    "cphf_matvec",
+    "cphf_solve",
     "nuclear_source_weights",
 }
 

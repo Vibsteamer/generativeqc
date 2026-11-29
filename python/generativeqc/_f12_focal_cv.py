@@ -1999,6 +1999,8 @@ def molecular_delta_cv_mp2_energy_and_forces(
 
         from scipy.sparse.linalg import LinearOperator, minres
 
+        from ._f12_cv_dfmp2_native import NativeStatusError
+
         tol_key = "rtol" if "rtol" in signature(minres).parameters else "tol"
         if restricted:
             va = n - oa
@@ -2006,95 +2008,135 @@ def molecular_delta_cv_mp2_energy_and_forces(
             g_rhf = drivers[0]
             if not np.allclose(g_rhf, drivers[1], atol=1e-10, rtol=1e-10):
                 raise ValueError("RHF orbital response driver is not spin-symmetric")
-            inv_diag = 1.0 / np.maximum(np.abs(gaps["alpha"].ravel()), 1e-2)
-            precond = LinearOperator(
-                (ra, ra), matvec=lambda x: x * inv_diag, dtype=np.float64
-            )
-
-            def rhf_matvec(vector: np.ndarray) -> np.ndarray:
-                out_a, _ = aot.run_cphf_matvec(
+            maxiter_rhf = max(128, 4 * ra)
+            try:
+                z_a, _ = aot.run_cphf_solve(
                     df_a,
                     None,
                     gaps["alpha"],
                     None,
-                    vector.reshape(va, oa),
-                    None,
+                    g_rhf,
                     oa,
                     ob,
                     restricted=True,
+                    rtol=1e-12,
+                    maxiter=maxiter_rhf,
+                    gap_floor=1e-2,
+                    residual_rtol=1e-9,
                 )
-                return out_a.ravel()
+            except NativeStatusError as exc:
+                if exc.status != 4:
+                    raise
+                # Bounded fallback when the resident MINRES slots exceed the device budget.
+                inv_diag = 1.0 / np.maximum(np.abs(gaps["alpha"].ravel()), 1e-2)
+                precond = LinearOperator(
+                    (ra, ra), matvec=lambda x: x * inv_diag, dtype=np.float64
+                )
 
-            z_a, status = minres(
-                LinearOperator((ra, ra), matvec=rhf_matvec, dtype=np.float64),
-                g_rhf,
-                M=precond,
-                **{tol_key: 1e-12},
-                maxiter=max(128, 4 * ra),
-            )
-            if status:
-                raise RuntimeError(
-                    f"Matrix-free RHF DF-HF orbital response did not converge ({status})"
+                def rhf_matvec(vector: np.ndarray) -> np.ndarray:
+                    out_a, _ = aot.run_cphf_matvec(
+                        df_a,
+                        None,
+                        gaps["alpha"],
+                        None,
+                        vector.reshape(va, oa),
+                        None,
+                        oa,
+                        ob,
+                        restricted=True,
+                    )
+                    return out_a.ravel()
+
+                z_a, status = minres(
+                    LinearOperator((ra, ra), matvec=rhf_matvec, dtype=np.float64),
+                    g_rhf,
+                    M=precond,
+                    **{tol_key: 1e-12},
+                    maxiter=maxiter_rhf,
                 )
-            res_norm = np.linalg.norm(rhf_matvec(z_a) - g_rhf)
-            if res_norm > 1e-9 * max(1.0, np.linalg.norm(g_rhf)):
-                raise ValueError(
-                    f"Matrix-free RHF DF-HF orbital response residual {res_norm:.3e} exceeds tolerance"
-                )
+                if status:
+                    raise RuntimeError(
+                        f"Matrix-free RHF DF-HF orbital response did not converge ({status})"
+                    )
+                res_norm = np.linalg.norm(rhf_matvec(z_a) - g_rhf)
+                if res_norm > 1e-9 * max(1.0, np.linalg.norm(g_rhf)):
+                    raise ValueError(
+                        f"Matrix-free RHF DF-HF orbital response residual {res_norm:.3e} exceeds tolerance"
+                    )
             z = np.concatenate((z_a, z_a))
         else:
             driver = np.concatenate(drivers)
             r = driver.size
-            gap_vec = np.concatenate(
-                [gaps[s].ravel() for s, o in zip(spins, occs, strict=True) if o]
-            )
-            inv_diag = 1.0 / np.maximum(np.abs(gap_vec), 1e-2)
-            precond = LinearOperator(
-                (r, r), matvec=lambda x: x * inv_diag, dtype=np.float64
-            )
             va, vb = n - oa, n - ob
             ra = va * oa
-            empty_a = np.empty((va, 0), dtype=np.float64)
-            empty_b = np.empty((vb, 0), dtype=np.float64)
-
-            def uhf_matvec(vector: np.ndarray) -> np.ndarray:
-                ta = vector[:ra].reshape(va, oa) if oa else empty_a
-                tb = vector[ra:].reshape(vb, ob) if ob else empty_b
-                out_a, out_b = aot.run_cphf_matvec(
+            maxiter_uhf = max(128, 4 * r)
+            try:
+                z, _ = aot.run_cphf_solve(
                     df_a,
                     df_b,
-                    gaps.get("alpha", empty_a),
-                    gaps.get("beta", empty_b),
-                    ta,
-                    tb,
+                    gaps.get("alpha"),
+                    gaps.get("beta"),
+                    driver,
                     oa,
                     ob,
                     restricted=False,
+                    rtol=1e-12,
+                    maxiter=maxiter_uhf,
+                    gap_floor=1e-2,
+                    residual_rtol=1e-9,
                 )
-                parts = []
-                if oa:
-                    parts.append(out_a.ravel())
-                if ob:
-                    assert out_b is not None
-                    parts.append(out_b.ravel())
-                return np.concatenate(parts)
+            except NativeStatusError as exc:
+                if exc.status != 4:
+                    raise
+                # Bounded fallback when the resident MINRES slots exceed the device budget.
+                gap_vec = np.concatenate(
+                    [gaps[s].ravel() for s, o in zip(spins, occs, strict=True) if o]
+                )
+                inv_diag = 1.0 / np.maximum(np.abs(gap_vec), 1e-2)
+                precond = LinearOperator(
+                    (r, r), matvec=lambda x: x * inv_diag, dtype=np.float64
+                )
+                empty_a = np.empty((va, 0), dtype=np.float64)
+                empty_b = np.empty((vb, 0), dtype=np.float64)
 
-            z, status = minres(
-                LinearOperator((r, r), matvec=uhf_matvec, dtype=np.float64),
-                driver,
-                M=precond,
-                **{tol_key: 1e-12},
-                maxiter=max(128, 4 * r),
-            )
-            if status:
-                raise RuntimeError(
-                    f"Matrix-free UHF DF-HF orbital response did not converge ({status})"
+                def uhf_matvec(vector: np.ndarray) -> np.ndarray:
+                    ta = vector[:ra].reshape(va, oa) if oa else empty_a
+                    tb = vector[ra:].reshape(vb, ob) if ob else empty_b
+                    out_a, out_b = aot.run_cphf_matvec(
+                        df_a,
+                        df_b,
+                        gaps.get("alpha", empty_a),
+                        gaps.get("beta", empty_b),
+                        ta,
+                        tb,
+                        oa,
+                        ob,
+                        restricted=False,
+                    )
+                    parts = []
+                    if oa:
+                        parts.append(out_a.ravel())
+                    if ob:
+                        assert out_b is not None
+                        parts.append(out_b.ravel())
+                    return np.concatenate(parts)
+
+                z, status = minres(
+                    LinearOperator((r, r), matvec=uhf_matvec, dtype=np.float64),
+                    driver,
+                    M=precond,
+                    **{tol_key: 1e-12},
+                    maxiter=maxiter_uhf,
                 )
-            res_norm = np.linalg.norm(uhf_matvec(z) - driver)
-            if res_norm > 1e-9 * max(1.0, np.linalg.norm(driver)):
-                raise ValueError(
-                    f"Matrix-free UHF DF-HF orbital response residual {res_norm:.3e} exceeds tolerance"
-                )
+                if status:
+                    raise RuntimeError(
+                        f"Matrix-free UHF DF-HF orbital response did not converge ({status})"
+                    )
+                res_norm = np.linalg.norm(uhf_matvec(z) - driver)
+                if res_norm > 1e-9 * max(1.0, np.linalg.norm(driver)):
+                    raise ValueError(
+                        f"Matrix-free UHF DF-HF orbital response residual {res_norm:.3e} exceeds tolerance"
+                    )
 
         p_a = np.zeros((n, n), dtype=np.float64)
         sm_a = np.zeros((n, n), dtype=np.float64)

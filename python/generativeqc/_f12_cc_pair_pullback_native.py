@@ -55,6 +55,20 @@ def checked_device_budget(budget_bytes: int, *, host_reference: bool) -> int:
     return value
 
 
+class PairPullbackInputError(RuntimeError, ValueError):
+    """Native CC-F12 pair pullback rejected invalid or non-finite inputs (status -1)."""
+
+
+def _check_pullback_rc(rc: int, label: str) -> None:
+    if rc == 0:
+        return
+    if rc == -1:
+        raise PairPullbackInputError(
+            f"Nonfinite or invalid input rejected by {label} (status {rc})"
+        )
+    raise RuntimeError(f"{label} failed with status {rc}")
+
+
 def _validate_f64_array(
     arr: np.ndarray | None,
     expected_shape: tuple[int, ...],
@@ -82,8 +96,7 @@ def _validate_f64_array(
     out = np.ascontiguousarray(arr, dtype=np.float64)
     if not out.flags.c_contiguous or out.dtype != np.float64:
         raise ValueError(f"{name} failed contiguous float64 normalization")
-    if not np.isfinite(out).all():
-        raise ValueError(f"Nonfinite input in {name} passed to native pair pullback")
+    # Native entry points check all input arrays in-place before computing.
     return out
 
 
@@ -260,8 +273,7 @@ def run_w_pullback_native(
         _dptr(b_mgc),
         _dptr(b_co),
     )
-    if rc != 0:
-        raise RuntimeError(f"native CC W MO pullback failed with status {rc}")
+    _check_pullback_rc(rc, "native CC W MO pullback")
     out = {
         "bar_fit_obs_l": b_fo_l,
         "bar_raw_obs_r": b_ro_r,
@@ -277,9 +289,6 @@ def run_w_pullback_native(
         out["bar_raw_gc_r"] = b_gcr_t.transpose(1, 0, 2)
         assert b_co is not None
         out["bar_cross_overlap"] = b_co
-    for key, arr in out.items():
-        if not np.isfinite(arr).all():
-            raise RuntimeError(f"native CC W MO pullback produced nonfinite output in {key}")
     return out
 
 
@@ -363,8 +372,7 @@ def run_c_pullback_native(
         _dptr(b_f_r),
         _dptr(b_co),
     )
-    if rc != 0:
-        raise RuntimeError(f"native CC C MO pullback failed with status {rc}")
+    _check_pullback_rc(rc, "native CC C MO pullback")
     out = {
         "bar_fit_l": b_fl_t.transpose(1, 0, 2),
         "bar_raw_g_l": b_gl_t.transpose(1, 0, 2),
@@ -377,9 +385,6 @@ def run_c_pullback_native(
         out["bar_fock_r"] = b_f_r
         assert b_co is not None
         out["bar_cross_overlap"] = b_co
-    for key, arr in out.items():
-        if not np.isfinite(arr).all():
-            raise RuntimeError(f"native CC C MO pullback produced nonfinite output in {key}")
     return out
 
 
@@ -577,8 +582,7 @@ def run_scalar_pullback_native(
         _dptr(b_k_r),
         _dptr(b_co),
     )
-    if rc != 0:
-        raise RuntimeError(f"native CC scalar MO pullback failed with status {rc}")
+    _check_pullback_rc(rc, "native CC scalar MO pullback")
 
     out = {
         "bar_fit_l": b_fl_t.transpose(1, 0, 2),
@@ -610,9 +614,4 @@ def run_scalar_pullback_native(
         out["bar_exch_r"] = b_k_r
         assert b_co is not None
         out["bar_cross_overlap"] = b_co
-    if not np.isfinite(energies).all():
-        raise RuntimeError("native CC scalar MO pullback produced nonfinite energy")
-    for key, arr in out.items():
-        if not np.isfinite(arr).all():
-            raise RuntimeError(f"native CC scalar MO pullback produced nonfinite output in {key}")
     return float(energies[0]), float(energies[1]), float(energies[2]), out
