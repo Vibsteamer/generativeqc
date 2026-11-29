@@ -821,4 +821,8 @@ macro(generativeqc_add_native_tests)
     endif()
   endif()
   generativeqc_add_ordered_gram_host_admission_test()
+
+  # P3-Engine native tests
+  generativeqc_native_test(generativeqc_perf2_cpu_whitening_tests
+                       tests/native/test_perf2_cpu_whitening.cpp)
 endmacro()

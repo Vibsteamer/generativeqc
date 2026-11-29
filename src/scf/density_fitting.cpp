@@ -1,4 +1,5 @@
 #include "scf/density_fitting.hpp"
+#include "scf/density_fitting_whitening.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,15 +8,19 @@
 #include <new>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "molecule/basis.hpp"
+#include "runtime/df_progress_trace.hpp"
+#include "runtime/host_component_trace.hpp"
 #include "scf/cuda_density_fitting_eigen.hpp"
 #include "scf/cuda_density_fitting_final_state.hpp"
 #include "scf/df_exchange_policy.hpp"
 #include "scf/df_projected_exchange_schedule.hpp"
 #include "scf/df_streamed_k_policy.hpp"
+#include "tensor/cpu/lp64_provider.hpp"
 #include "tensor/cpu_linalg.hpp"
 #include "tensor/symmetric_matrix_function.hpp"
 
@@ -648,6 +653,68 @@ void fill_auxiliary_major(DensityFittingThreeCenter& result) {
     for (std::size_t q = 0; q < result.naux; ++q)
       result.auxiliary_major_values[q * pairs + pair] = result.values[pair * result.naux + q];
 }
+
+void symmetrize_metric(const std::vector<double>& metric, std::size_t naux,
+                       std::vector<double>& symmetric, double& matrix_scale) {
+  matrix_scale = 0.0;
+  for (std::size_t i = 0; i < naux; ++i) {
+    for (std::size_t j = 0; j < naux; ++j) {
+      const double value = 0.5 * (metric[i * naux + j] + metric[j * naux + i]);
+      symmetric[i * naux + j] = value;
+      matrix_scale = std::max(matrix_scale, std::abs(value));
+    }
+  }
+}
+
+// dsyevd returns the exact spectrum of M + E with ||E||_2 <= p(n) eps ||M||_2, which the
+// Frobenius norm bounds. A smallest eigenvalue within this band of the cutoff leaves the
+// full-rank decision to the tight Jacobi path, so the retained branch cannot change.
+constexpr double kWhiteningBackwardErrorFactor = 16.0;
+
+// Solves `matrix` in place; returns null on success, otherwise a static fallback reason.
+const char* lapack_whitening_eigen(const tensor::cpu::CpuLinearAlgebraBackend& backend,
+                                   std::vector<double>& matrix, std::size_t n, double matrix_scale,
+                                   double absolute_threshold, std::vector<double>& values) {
+  using tensor::cpu::LapackInt;
+  constexpr LapackInt kRowMajor = 101;
+  const auto eigen = tensor::cpu::bind_symmetric_eigen(backend);
+  if (!eigen) return "backend_unavailable";
+  constexpr auto kLapackMaximum = static_cast<std::size_t>(std::numeric_limits<LapackInt>::max());
+  if (n > kLapackMaximum || matrix_scale <= 0.0) return "lapack_dimension";
+  double scaled_squares = 0.0;
+  for (const double value : matrix)
+    scaled_squares += (value / matrix_scale) * (value / matrix_scale);
+  const double band = kWhiteningBackwardErrorFactor * static_cast<double>(n) *
+                      std::numeric_limits<double>::epsilon() * matrix_scale *
+                      std::sqrt(scaled_squares);
+  const auto order = static_cast<LapackInt>(n);
+  values.assign(n, 0.0);
+  const tensor::cpu::ScopedSequentialBlas sequential(backend);
+  double work_query = 0.0;
+  LapackInt integer_work_query = 0;
+  if (eigen(kRowMajor, 'V', 'L', order, matrix.data(), order, values.data(), &work_query, -1,
+            &integer_work_query, -1) != 0 ||
+      !(work_query >= 1.0 && work_query <= static_cast<double>(kLapackMaximum)) ||
+      integer_work_query < 1)
+    return "lapack_workspace";
+  std::vector<double> work;
+  std::vector<LapackInt> integer_work;
+  try {
+    work.resize(static_cast<std::size_t>(work_query));
+    integer_work.resize(static_cast<std::size_t>(integer_work_query));
+  } catch (const std::bad_alloc&) {
+    return "lapack_workspace";
+  }
+  if (eigen(kRowMajor, 'V', 'L', order, matrix.data(), order, values.data(), work.data(),
+            static_cast<LapackInt>(work.size()), integer_work.data(), integer_work_query) != 0)
+    return "lapack_info";
+  for (std::size_t k = 0; k < n; ++k)
+    if (!std::isfinite(values[k]) || (k > 0 && values[k] < values[k - 1])) return "lapack_spectrum";
+  if (!std::all_of(matrix.begin(), matrix.end(), [](double value) { return std::isfinite(value); }))
+    return "lapack_vectors";
+  if (!(values.front() - absolute_threshold > band)) return "cutoff_guard_band";
+  return nullptr;
+}
 }  // namespace
 
 DensityFittingThreeCenter orthonormalize_density_fitting_three_center(
@@ -700,6 +767,17 @@ DensityFittingThreeCenter orthonormalize_density_fitting_three_center(
 DensityFittingThreeCenter prepare_cpu_df_scf_three_center(
     const integrals::DensityFittingIntegralData& raw, double relative_threshold,
     bool* metric_response_valid) {
+  tensor::cpu::CpuLinearAlgebraBackend backend;
+  std::string error;
+  const bool ready = tensor::cpu::prepare_lp64_runtime_backend(backend, error) ==
+                     tensor::cpu::Lp64BackendStatus::success;
+  return prepare_cpu_df_scf_three_center(raw, relative_threshold, metric_response_valid,
+                                         ready ? &backend : nullptr);
+}
+
+DensityFittingThreeCenter prepare_cpu_df_scf_three_center(
+    const integrals::DensityFittingIntegralData& raw, double relative_threshold,
+    bool* metric_response_valid, const tensor::cpu::CpuLinearAlgebraBackend* whitening_backend) {
   const auto naux = raw.naux;
   const auto tensor_elements = checked_three_center_elements(raw.nbf, naux);
   if (raw.three_center.size() != tensor_elements)
@@ -715,18 +793,26 @@ DensityFittingThreeCenter prepare_cpu_df_scf_three_center(
   // the tighter full-rank eigensolve, whose modes are applied before contracting auxiliary indices.
   auto symmetric = std::move(classification.inverse_square_root);
   double matrix_scale = 0.0;
-  for (std::size_t i = 0; i < naux; ++i) {
-    for (std::size_t j = 0; j < naux; ++j) {
-      const double value = 0.5 * (raw.metric[i * naux + j] + raw.metric[j * naux + i]);
-      symmetric[i * naux + j] = value;
-      matrix_scale = std::max(matrix_scale, std::abs(value));
-    }
+  symmetrize_metric(raw.metric, naux, symmetric, matrix_scale);
+  tensor::CpuSymmetricEigenResult eig;
+  const char* fallback = "backend_unavailable";
+  if (whitening_backend != nullptr) {
+    runtime::host_trace::Region lapack("cpu_df_whitening_lapack", naux);
+    fallback = lapack_whitening_eigen(*whitening_backend, symmetric, naux, matrix_scale,
+                                      classification.absolute_threshold, eig.values);
   }
-  const tensor::CpuLinalgPlan scalar{tensor::CpuLinalgProvider::scalar,
-                                     tensor::CpuLinalgThreadOwnership::task_parallel, 1};
-  const double tolerance = std::numeric_limits<double>::epsilon() * matrix_scale /
-                           static_cast<double>(naux);
-  auto eig = tensor::cpu_symmetric_eigen(std::move(symmetric), naux, scalar, tolerance);
+  if (fallback == nullptr) {
+    eig.vectors = std::move(symmetric);
+  } else {
+    runtime::host_trace::Region jacobi("cpu_df_whitening_jacobi", naux);
+    runtime::df_progress::label("fallback_reason", fallback);
+    symmetrize_metric(raw.metric, naux, symmetric, matrix_scale);
+    const tensor::CpuLinalgPlan scalar{tensor::CpuLinalgProvider::scalar,
+                                       tensor::CpuLinalgThreadOwnership::task_parallel, 1};
+    const double tolerance =
+        std::numeric_limits<double>::epsilon() * matrix_scale / static_cast<double>(naux);
+    eig = tensor::cpu_symmetric_eigen(std::move(symmetric), naux, scalar, tolerance);
+  }
   if (!(eig.values.front() > classification.absolute_threshold)) {
     // A marginal spectrum must keep the original retained subspace and response decision.
     eig = {};
