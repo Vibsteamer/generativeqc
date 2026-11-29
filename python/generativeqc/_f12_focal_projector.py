@@ -486,6 +486,102 @@ def compensated_cabs_frame_cotangent_checks(
     return bool(skew_ok and recon_ok and dual_ok)
 
 
+OZAKI_CABS_FRAME_COL_NORM_THRESHOLD = 2.0e3
+OZAKI_CABS_OVERLAP_COND_THRESHOLD = 1.0e6
+
+
+def _cabs_overlap_needs_ozaki(
+    overlap: np.ndarray,
+    obs: int,
+    frame: np.ndarray,
+    *,
+    col_norm_threshold: float = OZAKI_CABS_FRAME_COL_NORM_THRESHOLD,
+    cond_threshold: float = OZAKI_CABS_OVERLAP_COND_THRESHOLD,
+) -> tuple[bool, tuple[np.ndarray, bool] | None]:
+    """Return (needs_ozaki, chol_oo) for a full-rank CABS complement."""
+    from scipy.linalg import cho_factor, lapack
+
+    if frame.size == 0:
+        return False, None
+    max_col_norm = float(np.max(np.linalg.norm(frame, axis=0)))
+    if not np.isfinite(max_col_norm) or max_col_norm > col_norm_threshold:
+        return True, None
+    s_oo = overlap[:obs, :obs]
+    chol = cho_factor(s_oo, lower=True)
+    anorm = float(np.linalg.norm(s_oo, 1))
+    if not np.isfinite(anorm) or anorm <= 0.0:
+        return True, chol
+    rcond, info = lapack.dpocon(chol[0], anorm, uplo="L" if chol[1] else "U")
+    if info != 0 or not np.isfinite(rcond) or rcond <= 0.0 or (1.0 / rcond) > cond_threshold:
+        return True, chol
+    return False, chol
+
+
+def needs_compensated_cabs_overlap_bar(
+    overlap: np.ndarray,
+    obs: int,
+    frame: np.ndarray,
+    *,
+    col_norm_threshold: float = OZAKI_CABS_FRAME_COL_NORM_THRESHOLD,
+    cond_threshold: float = OZAKI_CABS_OVERLAP_COND_THRESHOLD,
+) -> bool:
+    """Return True when the full-rank CABS overlap cotangent requires Ozaki-4."""
+    needed, _ = _cabs_overlap_needs_ozaki(
+        overlap,
+        obs,
+        frame,
+        col_norm_threshold=col_norm_threshold,
+        cond_threshold=cond_threshold,
+    )
+    return needed
+
+
+def direct_full_rank_cabs_overlap_bar(
+    overlap: np.ndarray,
+    obs: int,
+    frame: np.ndarray,
+    frame_bar: np.ndarray,
+    *,
+    col_norm_threshold: float = OZAKI_CABS_FRAME_COL_NORM_THRESHOLD,
+    cond_threshold: float = OZAKI_CABS_OVERLAP_COND_THRESHOLD,
+) -> np.ndarray:
+    """Direct full-rank CABS overlap cotangent bar_S with Ozaki-4 condition gating.
+
+    Well-conditioned full-rank complements evaluate
+        bar_S = -sym(O @ bar_C @ C^T) - 0.5 * C @ sym(C^T @ bar_C) @ C^T
+    directly in FP64 BLAS. Diffuse or ill-conditioned complements whose frame
+    column norm or OBS overlap condition number exceeds the explicit thresholds
+    (or whose FP64 result overflows) dispatch to Ozaki-4 `full_rank_cabs_overlap_bar`.
+    """
+    from scipy.linalg import cho_solve
+
+    atomic, rank = frame.shape
+    if rank != atomic - obs or frame_bar.shape != (atomic, rank):
+        raise ValueError(
+            "Direct full-rank CABS overlap cotangent requires rank == atomic - obs"
+        )
+    needed, chol = _cabs_overlap_needs_ozaki(
+        overlap,
+        obs,
+        frame,
+        col_norm_threshold=col_norm_threshold,
+        cond_threshold=cond_threshold,
+    )
+    if needed:
+        return full_rank_cabs_overlap_bar(overlap, obs, frame, frame_bar)
+    assert chol is not None
+    m = frame.T @ frame_bar
+    m_sym = 0.5 * (m + m.T)
+    o_g_obs = cho_solve(chol, frame_bar[:obs, :])
+    cr = np.zeros((atomic, atomic), dtype=np.float64)
+    cr[:obs, :] = o_g_obs @ frame.T
+    norm_term = (frame @ m_sym) @ frame.T
+    bar_s = -0.5 * (cr + cr.T) - 0.5 * norm_term
+    if not np.isfinite(bar_s).all():
+        return full_rank_cabs_overlap_bar(overlap, obs, frame, frame_bar)
+    return 0.5 * (bar_s + bar_s.T)
+
+
 def full_rank_cabs_overlap_bar(
     overlap: np.ndarray,
     obs: int,

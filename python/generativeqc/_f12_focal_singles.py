@@ -142,7 +142,10 @@ def _relaxed_weights_aot(
         run_cabs_nuclear_weights,
         run_cabs_whiten_3c,
     )
-    from ._f12_focal_projector import focal_cabs_projector, full_rank_cabs_overlap_bar
+    from ._f12_focal_projector import (
+        direct_full_rank_cabs_overlap_bar,
+        focal_cabs_projector,
+    )
     from .f12_orbital_response import _solve_orbital_response
 
     mb = checked_integer(
@@ -166,7 +169,7 @@ def _relaxed_weights_aot(
         )
     if use_direct_full_rank:
         assert cabs_frame_bar is not None
-        overlap = full_rank_cabs_overlap_bar(
+        overlap = direct_full_rank_cabs_overlap_bar(
             one.overlap, one.obs_ao_count, complement, cabs_frame_bar
         )
     else:
