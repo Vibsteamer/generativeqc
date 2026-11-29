@@ -92,3 +92,46 @@ def test_large_radial_pwcvtz_pp_atomic_core_succeeds_and_honors_tight_budget(
         match=r"GENERATIVEQC error 7.*spherical atomic RHF exceeds its numeric budget",
     ):
         _compute_atomic_core_orbitals(basis, element, budget_bytes=256 << 20)
+
+
+def test_atomic_core_prunes_zero_padded_general_contraction_primitives() -> None:
+    """Zero-coefficient general-contraction padding must match segmented shells bit-for-bit."""
+    from generativeqc.basis import BasisShell
+
+    basis_seg, element_seg = _bse_pwcvtz_pp_basis(35)
+    padded_shells = []
+    for shell in element_seg.shells:
+        if shell.angular_momentum <= 2 and len(shell.coefficients) == 1:
+            exps = shell.exponents
+            col = shell.coefficients[0]
+            # Pad each segmented shell with 15 extra dummy exponents carrying 0.0 coefficients,
+            # mimicking sparse general-contraction blocks where nnz=1 columns share a large exponent list.
+            pad_exps = tuple(exps) + tuple(0.11 * (1.7**k) for k in range(15))
+            pad_col = tuple(col) + (0.0,) * 15
+            padded_shells.append(
+                BasisShell(shell.angular_momentum, pad_exps, (pad_col,))
+            )
+        else:
+            padded_shells.append(shell)
+    from dataclasses import replace
+
+    element_pad = replace(element_seg, shells=tuple(padded_shells))
+    basis_pad = BasisSet(
+        "aug-cc-pwCVTZ-PP-Z35-zero-padded",
+        (element_pad,),
+        BasisProvenance(
+            "synthetic zero-padded general-contraction parity test",
+            "local-test",
+            "BSD-3-Clause",
+            canonical_hash([element_content_sha256(element_pad, "spherical")]),
+        ),
+        "spherical",
+    )
+
+    orb_seg, ene_seg = _compute_atomic_core_orbitals(basis_seg, element_seg)
+    orb_pad, ene_pad = _compute_atomic_core_orbitals(basis_pad, element_pad)
+    np.testing.assert_allclose(ene_pad, ene_seg, rtol=0.0, atol=1e-13)
+    # Match occupied core subspace projection (invariant to column sign / degenerate rotations)
+    assert orb_pad.shape == orb_seg.shape
+    proj_diff = np.max(np.abs(orb_pad @ orb_pad.T - orb_seg @ orb_seg.T))
+    assert proj_diff <= 1e-13

@@ -54,7 +54,12 @@ AtomicProblem atomic_problem(const core::System& system, std::size_t atom,
     const bool occupied_channel = shell.angular_momentum < occupations.size() &&
                                   occupations[shell.angular_momentum] != 0;
     if (shell.atom_index == atom && occupied_channel) {
-      result.system.shells.push_back({0, shell.angular_momentum, shell.primitives});
+      std::vector<core::Primitive> primitives;
+      primitives.reserve(shell.primitives.size());
+      for (const auto& primitive : shell.primitives)
+        if (primitive.coefficient != 0.0) primitives.push_back(primitive);
+      result.system.shells.push_back(
+          {0, shell.angular_momentum, primitives.empty() ? shell.primitives : std::move(primitives)});
       for (std::size_t component = 0; component < count; ++component)
         result.target_aos.push_back(offset + component);
     }
