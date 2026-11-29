@@ -36,17 +36,16 @@ def _check_c_int(value: int, name: str, *, low: int = 0) -> int:
     return ival
 
 
-def _check_finite_tiled(arr: np.ndarray, name: str) -> None:
-    if arr.size == 0:
+class ExtFockNonFiniteError(RuntimeError, ValueError):
+    """Native ext_fock kernel rejected non-finite inputs or outputs (status -4)."""
+
+
+def _check_ext_fock_rc(rc: int, name: str) -> None:
+    if rc == 0:
         return
-    if arr.ndim == 3 and arr.nbytes > (16 << 20):
-        step = max(1, (16 << 20) // max(1, arr.shape[1] * arr.shape[2] * arr.itemsize))
-        for i in range(0, arr.shape[0], step):
-            if not np.isfinite(arr[i : i + step]).all():
-                raise ValueError(f"{name} contains non-finite values")
-        return
-    if not np.isfinite(arr).all():
-        raise ValueError(f"{name} contains non-finite values")
+    if rc == -4:
+        raise ExtFockNonFiniteError(f"{name} rejected non-finite values (status {rc})")
+    raise RuntimeError(f"{name} failed with status {rc}")
 
 
 def _as_checked_f64_in(
@@ -60,9 +59,8 @@ def _as_checked_f64_in(
         raise ValueError(f"{name} must have dtype float64, got {arr.dtype}")
     if arr.shape != expected_shape:
         raise ValueError(f"{name} must have shape {expected_shape}, got {arr.shape}")
-    out = np.ascontiguousarray(arr, dtype=np.float64)
-    _check_finite_tiled(out, name)
-    return out
+    # Native entry points validate input finiteness in-place with O(1) memory.
+    return np.ascontiguousarray(arr, dtype=np.float64)
 
 
 def _check_f64_out(
@@ -72,6 +70,7 @@ def _check_f64_out(
     *,
     check_finite: bool = True,
 ) -> np.ndarray:
+    del check_finite
     if not isinstance(arr, np.ndarray):
         raise ValueError(f"{name} must be a float64 numpy ndarray")
     if arr.dtype != np.float64:
@@ -82,8 +81,6 @@ def _check_f64_out(
         raise ValueError(f"{name} must be a writeable float64 array")
     if arr.shape != expected_shape:
         raise ValueError(f"{name} must have shape {expected_shape}, got {arr.shape}")
-    if check_finite:
-        _check_finite_tiled(arr, name)
     return arr
 
 
@@ -127,8 +124,7 @@ class ExtFockNative:
         occ_c = _as_checked_f64_in(occ, (n, o), "occ")
         out = np.empty((qt, o, n), dtype=np.float64)
         rc = self.half_fwd_fn(qt, n, o, _dptr(raw_c), _dptr(occ_c), _dptr(out))
-        if rc != 0:
-            raise RuntimeError(f"gqc_f12_ext_fock_half_fwd failed with status {rc}")
+        _check_ext_fock_rc(rc, "gqc_f12_ext_fock_half_fwd")
         return out
 
     def fwd(
@@ -211,8 +207,7 @@ class ExtFockNative:
             _dptr(K_b),
             _dptr(rho),
         )
-        if rc != 0:
-            raise RuntimeError(f"gqc_f12_ext_fock_fwd failed with status {rc}")
+        _check_ext_fock_rc(rc, "gqc_f12_ext_fock_fwd")
         return D_a, D_b, K_a, K_b, rho
 
     def j_fwd(
@@ -229,8 +224,7 @@ class ExtFockNative:
         rho_c = _as_checked_f64_in(rho_tile, (qt,), "rho_tile")
         _check_f64_out(j_acc, (n, n), "j_acc", check_finite=True)
         rc = self.j_fwd_fn(qt, n, _dptr(raw_c), _dptr(rho_c), _dptr(j_acc))
-        if rc != 0:
-            raise RuntimeError(f"gqc_f12_ext_fock_j_fwd failed with status {rc}")
+        _check_ext_fock_rc(rc, "gqc_f12_ext_fock_j_fwd")
 
     def congruence_rev(
         self,
@@ -251,8 +245,7 @@ class ExtFockNative:
         rc = self.congruence_rev_fn(
             n, ext, _dptr(c_c), _dptr(f_c), _dptr(bm_c), _dptr(bar_f), _dptr(bar_coeff_acc)
         )
-        if rc != 0:
-            raise RuntimeError(f"gqc_f12_ext_fock_congruence_rev failed with status {rc}")
+        _check_ext_fock_rc(rc, "gqc_f12_ext_fock_congruence_rev")
         return bar_f
 
     def j_rev(
@@ -285,8 +278,7 @@ class ExtFockNative:
             _dptr(bar_rho),
             _dptr(bar_raw_tile),
         )
-        if rc != 0:
-            raise RuntimeError(f"gqc_f12_ext_fock_j_rev failed with status {rc}")
+        _check_ext_fock_rc(rc, "gqc_f12_ext_fock_j_rev")
         return bar_rho
 
     def rev(
@@ -372,8 +364,7 @@ class ExtFockNative:
             _dptr(bar_occ_b_acc if ob > 0 else None),
             _dptr(metric_bar),
         )
-        if rc != 0:
-            raise RuntimeError(f"gqc_f12_ext_fock_rev failed with status {rc}")
+        _check_ext_fock_rc(rc, "gqc_f12_ext_fock_rev")
         return bar_R_a, bar_R_b, metric_bar
 
     def half_rev(
@@ -452,8 +443,7 @@ class ExtFockNative:
             _dptr(bar_occ_a_acc if oa > 0 else None),
             _dptr(bar_occ_b_acc if ob > 0 else None),
         )
-        if rc != 0:
-            raise RuntimeError(f"gqc_f12_ext_fock_half_rev failed with status {rc}")
+        _check_ext_fock_rc(rc, "gqc_f12_ext_fock_half_rev")
 
 
 def bind_ext_fock_native(

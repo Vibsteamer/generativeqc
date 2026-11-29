@@ -16,19 +16,20 @@ _GIB = 1 << 30
 
 # Tuple format: (symbol_key, int_dims, budget_bytes, ptr_count, expected_rc)
 # With no visible CUDA device, rc == 3 means the budget was admitted and stream
-# creation failed. rc == 4 means kErrOom was returned BEFORE CUDA init.
+# creation failed. rc == 4 means kErrOom was returned BEFORE CUDA init. Every
+# admission reserves the 4 MiB cuBLAS workspace of the entry point's handle.
 CASES = [
     # 1. Default budget (budget_bytes == 0 -> 1 / 2.5 / 2.8 GiB defaults)
-    ("mp2_factors_fwd", (11584, 2, 1, 1, 1), 0, 5, 3),
-    ("mp2_factors_fwd", (11585, 2, 1, 1, 1), 0, 5, 4),
-    ("mp2_factors_rev", (8191, 2, 1, 1, 1), 0, 10, 3),
-    ("mp2_factors_rev", (8192, 2, 1, 1, 1), 0, 10, 4),
+    ("mp2_factors_fwd", (11562, 2, 1, 1, 1), 0, 5, 3),
+    ("mp2_factors_fwd", (11563, 2, 1, 1, 1), 0, 5, 4),
+    ("mp2_factors_rev", (8175, 2, 1, 1, 1), 0, 10, 3),
+    ("mp2_factors_rev", (8176, 2, 1, 1, 1), 0, 10, 4),
     # The streamed back-projection can exceed its budget independently of the metric stage.
     ("mp2_factors_rev", (1, 8192, 1, 1, 1), 0, 10, 4),
-    ("cphf_matvec", (1, 6986, 3493, 3493, 1, 1), 0, 8, 3),
-    ("cphf_matvec", (1, 6987, 3493, 3493, 1, 1), 0, 8, 4),
-    ("cphf_matvec", (1, 5315, 2657, 2657, 0, 1), 0, 8, 3),
-    ("cphf_matvec", (1, 5316, 2658, 2658, 0, 1), 0, 8, 4),
+    ("cphf_matvec", (1, 6972, 3486, 3486, 1, 1), 0, 8, 3),
+    ("cphf_matvec", (1, 6973, 3486, 3486, 1, 1), 0, 8, 4),
+    ("cphf_matvec", (1, 5305, 2652, 2652, 0, 1), 0, 8, 3),
+    ("cphf_matvec", (1, 5306, 2653, 2653, 0, 1), 0, 8, 4),
     ("mp2_pairs", (1, 1, 2**24, 2, 2, 8, 8, 1, 1, 1), 0, 14, 4),
     ("mp2_pairs", (0, 1, 2**24, 2, 2, 8, 8, 1, 1, 1), 0, 14, 4),
     ("mp2_pairs", (1, 1, 1, 128, 128, 1024, 1024, 1, 1, 1), 0, 14, 4),
@@ -36,8 +37,8 @@ CASES = [
     ("jk_mo_fock_fwd", (20000, 2, 1, 1, 1, 1), 0, 9, 4),
     ("jk_fock_pullback", (11000, 2, 1, 1, 1, 1), 0, 14, 3),
     ("jk_fock_pullback", (12000, 2, 1, 1, 1, 1), 0, 14, 4),
-    ("nuclear_source_weights", (11060, 2, 1, 1, 1, 1), 0, 13, 3),
-    ("nuclear_source_weights", (11061, 2, 1, 1, 1, 1), 0, 13, 4),
+    ("nuclear_source_weights", (11052, 2, 1, 1, 1, 1), 0, 13, 3),
+    ("nuclear_source_weights", (11053, 2, 1, 1, 1, 1), 0, 13, 4),
     ("nuclear_source_weights", (1, 5200, 1, 1, 1, 1), 0, 13, 3),
     ("nuclear_source_weights", (1, 5200, 1, 1, 0, 1), 0, 13, 4),
     ("nuclear_source_weights", (1, 5100, 1, 1, 0, 1), 0, 13, 3),

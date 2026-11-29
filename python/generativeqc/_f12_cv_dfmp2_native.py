@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 import numpy as np
@@ -36,8 +36,122 @@ _SYMBOL_SPECS: dict[str, list] = {
     "jk_mo_fock_fwd": [ct.c_int] * 6 + [ct.c_uint64] + [_D_PTR] * 9,
     "jk_fock_pullback": [ct.c_int] * 6 + [ct.c_uint64] + [_D_PTR] * 14,
     "cphf_matvec": [ct.c_int] * 6 + [ct.c_uint64] + [_D_PTR] * 8,
+    "cphf_solve": [ct.c_int] * 7 + [ct.c_uint64] + [ct.c_double] * 2 + [_D_PTR] * 7,
     "nuclear_source_weights": [ct.c_int] * 6 + [ct.c_uint64] + [_D_PTR] * 13,
 }
+
+# Native CPHF solve statuses beyond the shared kernel codes.
+_CPHF_INDEFINITE_PRECONDITIONER = 10
+_CPHF_NON_SYMMETRIC_OPERATOR = 11
+_CPHF_NON_FINITE_KRYLOV = 12
+_MINRES_ITERATION_LIMIT = 6
+
+
+class NativeStatusError(RuntimeError):
+    """Failed native call; ``status`` is the C status code and ``detail`` its message."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(f"GENERATIVEQC error {status}: {detail}")
+        self.status = int(status)
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type, tuple[int, str]]:
+        return (type(self), (self.status, self.detail))
+
+
+class NativeNotImplementedError(NativeStatusError, NotImplementedError):
+    """Native call that reported an unimplemented capability."""
+
+
+@dataclass(frozen=True)
+class DeltaCVCphfDiagnostics:
+    """Record written by the native Delta-CV CPHF solve, in ABI order."""
+
+    istop: int
+    iterations: int
+    info: int
+    anorm: float
+    acond: float
+    rnorm: float
+    ynorm: float
+    arnorm: float
+    bnorm: float
+    true_residual: float
+    resident: bool
+    chunk: int
+    chunks: int
+    applies: int
+    h2d_bytes: int
+    d2h_bytes: int
+    device_bytes: int
+    cublas_workspace_bytes: int
+    residency_reason: int
+    status: int
+    beta1: float
+    dimension: int
+    maxiter: int
+    resident_bytes: int
+
+    @classmethod
+    def from_record(cls, record: np.ndarray) -> DeltaCVCphfDiagnostics:
+        values = {}
+        for field, value in zip(fields(cls), record.tolist(), strict=True):
+            if field.type == "float":
+                values[field.name] = float(value)
+            elif field.type == "bool":
+                values[field.name] = bool(value)
+            else:
+                values[field.name] = int(value)
+        return cls(**values)
+
+
+_CPHF_DIAGNOSTICS = len(fields(DeltaCVCphfDiagnostics))
+
+
+class DeltaCVNativeInputError(NativeStatusError, ValueError):
+    """A Delta-CV kernel rejected its inputs (status 1), such as a non-finite value.
+
+    The kernels check every array they read, so the bindings do not scan inputs again.
+    """
+
+
+class DeltaCVCphfNotConverged(RuntimeError):
+    """The orbital-response MINRES reached its iteration limit or a non-finite Krylov scalar."""
+
+    def __init__(self, message: str, diagnostics: DeltaCVCphfDiagnostics) -> None:
+        super().__init__(message)
+        self.diagnostics = diagnostics
+        self.status = diagnostics.status
+        self.istop = diagnostics.istop
+        self.iterations = diagnostics.iterations
+        self.residual = diagnostics.true_residual
+
+
+class DeltaCVCphfBreakdown(ValueError):
+    """The preconditioned Lanczos recurrence broke down (as SciPy raises ValueError)."""
+
+    def __init__(self, message: str, diagnostics: DeltaCVCphfDiagnostics) -> None:
+        super().__init__(message)
+        self.diagnostics = diagnostics
+        self.status = diagnostics.status
+        self.istop = diagnostics.istop
+        self.iterations = diagnostics.iterations
+        self.residual = diagnostics.true_residual
+
+
+class DeltaCVCphfResidualError(ValueError):
+    """The terminated orbital response fails its true-residual acceptance."""
+
+    def __init__(
+        self, message: str, diagnostics: DeltaCVCphfDiagnostics, tolerance: float
+    ) -> None:
+        super().__init__(message)
+        self.diagnostics = diagnostics
+        self.status = diagnostics.status
+        self.istop = diagnostics.istop
+        self.iterations = diagnostics.iterations
+        self.residual = diagnostics.true_residual
+        self.tolerance = tolerance
 
 
 def _dptr(arr: np.ndarray | None):
@@ -47,10 +161,7 @@ def _dptr(arr: np.ndarray | None):
 
 
 def _as_f64(arr: np.ndarray) -> np.ndarray:
-    out = np.ascontiguousarray(arr, dtype=np.float64)
-    if not np.isfinite(out).all():
-        raise ValueError("Nonfinite FP64 input passed to AOT DF-MP2 Delta-CV kernel")
-    return out
+    return np.ascontiguousarray(arr, dtype=np.float64)
 
 
 def _checked_budget(budget_bytes: int, *, host_reference: bool) -> int:
@@ -75,10 +186,14 @@ def _check_rc(rc: int, name: str) -> None:
     if rc == 0:
         return
     if rc == -2:
-        raise NotImplementedError(
-            f"AOT DF-MP2 Delta-CV CUDA kernel {name} is not implemented in this build"
+        raise NativeNotImplementedError(
+            rc, f"AOT DF-MP2 Delta-CV CUDA kernel {name} is not implemented in this build"
         )
-    raise RuntimeError(f"AOT DF-MP2 Delta-CV kernel {name} failed with status {rc}")
+    if rc == 1:
+        raise DeltaCVNativeInputError(
+            rc, f"AOT DF-MP2 Delta-CV kernel {name} rejected non-finite or inconsistent inputs"
+        )
+    raise NativeStatusError(rc, f"AOT DF-MP2 Delta-CV kernel {name} failed with status {rc}")
 
 
 @dataclass(frozen=True)
@@ -94,6 +209,7 @@ class DeltaCVNativeBindings:
     jk_mo_fock_fwd: object
     jk_fock_pullback: object
     cphf_matvec: object
+    cphf_solve: object
     nuclear_source_weights: object
     budget_bytes: int = 0
 
@@ -617,6 +733,120 @@ class DeltaCVNativeBindings:
         )
         _check_rc(rc, "cphf_matvec")
         return out_a, out_b
+
+    def run_cphf_solve(
+        self,
+        df_a: np.ndarray,
+        df_b: np.ndarray | None,
+        gap_a: np.ndarray | None,
+        gap_b: np.ndarray | None,
+        rhs: np.ndarray,
+        oa: int,
+        ob: int,
+        *,
+        restricted: bool,
+        rtol: float,
+        maxiter: int,
+        gap_floor: float,
+        residual_rtol: float,
+        q_chunk: int = 0,
+        budget_bytes: int | None = None,
+    ) -> tuple[np.ndarray, DeltaCVCphfDiagnostics]:
+        """Solve the DF-HF orbital response A z = rhs with native preconditioned MINRES.
+
+        A is the `run_cphf_matvec` operator and M = 1 / max(|gap|, gap_floor). Restricted
+        solves act on the alpha VO block only; unrestricted ones on the alpha block
+        followed by the beta block of every occupied spin. The iteration limit raises
+        `DeltaCVCphfNotConverged`, a Lanczos breakdown `DeltaCVCphfBreakdown`, and a true
+        residual above residual_rtol * max(1, ||rhs||) `DeltaCVCphfResidualError`.
+        """
+        dfa = _as_f64(df_a)
+        if dfa.ndim != 3 or dfa.shape[1] != dfa.shape[2]:
+            raise ValueError("Inconsistent df_a shape for AOT CPHF solve")
+        q, n, _ = dfa.shape
+        q = _check_c_int(q, "q", low=1)
+        n = _check_c_int(n, "n", low=1)
+        oa = _check_c_int(oa, "oa", low=0)
+        ob = _check_c_int(ob, "ob", low=0)
+        q_chunk = _check_c_int(q_chunk, "q_chunk", low=0)
+        maxiter = _check_c_int(maxiter, "maxiter", low=1)
+        eff_budget = self._effective_budget(budget_bytes)
+        if oa >= n or ob >= n:
+            raise ValueError("Occupied count must leave virtual orbitals in AOT CPHF solve")
+        if restricted and oa == 0:
+            raise ValueError("Restricted AOT CPHF solve requires occupied alpha orbitals")
+        do_b = not restricted and ob > 0
+        va, vb = n - oa, n - ob
+        ga = _as_f64(gap_a) if oa > 0 else None
+        if oa > 0 and (ga is None or ga.shape != (va, oa)):
+            raise ValueError("Inconsistent alpha gap shape for AOT CPHF solve")
+        dfb = _as_f64(df_b) if do_b and df_b is not None else None
+        gb = _as_f64(gap_b) if do_b and gap_b is not None else None
+        if do_b and (dfb is None or gb is None or dfb.shape != (q, n, n) or gb.shape != (vb, ob)):
+            raise ValueError("Inconsistent beta shapes for AOT CPHF solve")
+        r = (va * oa) + (vb * ob if do_b else 0)
+        b = _as_f64(rhs)
+        if b.shape != (r,):
+            raise ValueError(f"AOT CPHF solve right-hand side must have shape ({r},)")
+        for value, name in ((rtol, "rtol"), (gap_floor, "gap_floor"), (residual_rtol, "residual_rtol")):
+            if isinstance(value, bool) or not np.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be a finite non-negative number")
+        if gap_floor <= 0:
+            raise ValueError("gap_floor must be positive")
+
+        solution = np.empty(r, dtype=np.float64)
+        record = np.zeros(_CPHF_DIAGNOSTICS, dtype=np.float64)
+        rc = self.cphf_solve(  # type: ignore[operator]
+            q,
+            n,
+            oa,
+            ob,
+            int(restricted),
+            q_chunk,
+            maxiter,
+            eff_budget,
+            float(rtol),
+            float(gap_floor),
+            _dptr(dfa),
+            _dptr(dfb),
+            _dptr(ga),
+            _dptr(gb),
+            _dptr(b),
+            _dptr(solution),
+            _dptr(record),
+        )
+        diagnostics = DeltaCVCphfDiagnostics.from_record(record)
+        kind = "RHF" if restricted else "UHF"
+        if rc == _CPHF_NON_FINITE_KRYLOV:
+            raise DeltaCVCphfNotConverged(
+                f"Matrix-free {kind} DF-HF orbital response did not converge (non-finite "
+                f"Krylov scalar at iteration {diagnostics.iterations})",
+                diagnostics,
+            )
+        if rc in (_CPHF_INDEFINITE_PRECONDITIONER, _CPHF_NON_SYMMETRIC_OPERATOR):
+            reason = (
+                "indefinite preconditioner"
+                if rc == _CPHF_INDEFINITE_PRECONDITIONER
+                else "non-symmetric matrix"
+            )
+            raise DeltaCVCphfBreakdown(
+                f"Matrix-free {kind} DF-HF orbital response breakdown: {reason}", diagnostics
+            )
+        _check_rc(rc, "cphf_solve")
+        if diagnostics.istop == _MINRES_ITERATION_LIMIT:
+            raise DeltaCVCphfNotConverged(
+                f"Matrix-free {kind} DF-HF orbital response did not converge ({diagnostics.info})",
+                diagnostics,
+            )
+        tolerance = residual_rtol * max(1.0, diagnostics.bnorm)
+        if diagnostics.true_residual > tolerance:
+            raise DeltaCVCphfResidualError(
+                f"Matrix-free {kind} DF-HF orbital response residual "
+                f"{diagnostics.true_residual:.3e} exceeds tolerance",
+                diagnostics,
+                tolerance,
+            )
+        return solution, diagnostics
 
     def run_nuclear_source_weights(
         self,

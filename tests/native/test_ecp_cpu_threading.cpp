@@ -57,18 +57,33 @@ bool bitwise_equal(const std::vector<double>& a, const std::vector<double>& b) {
   return std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
 }
 
-void test_static_partition() {
-  using generativeqc::integrals::detail::static_radial_partition;
+void test_strided_partition() {
+  using generativeqc::integrals::detail::strided_radial_partition;
   for (std::size_t total : {std::size_t{0}, std::size_t{1}, std::size_t{7}, std::size_t{64},
                             std::size_t{127}}) {
     for (unsigned nthreads : {1U, 2U, 3U, 8U}) {
-      std::size_t cursor = 0;
+      std::vector<unsigned> hits(total, 0U);
+      std::size_t min_count = total + 1U;
+      std::size_t max_count = 0U;
       for (unsigned tid = 0; tid < nthreads; ++tid) {
-        const auto [b, e] = static_radial_partition(total, nthreads, tid);
-        require(b == cursor && b <= e && e <= total, "static_radial_partition invalid range");
-        cursor = e;
+        const auto part = strided_radial_partition(total, nthreads, tid);
+        std::size_t count = 0U;
+        if (!part.empty()) {
+          require(part.start == tid && part.end == total && part.step == nthreads,
+                  "strided_radial_partition returned unexpected stride parameters");
+          for (std::size_t r = part.start; r < part.end; r += part.step) {
+            require(r % nthreads == tid, "strided_radial_partition misaligned index");
+            ++hits[r];
+            ++count;
+          }
+        }
+        min_count = std::min(min_count, count);
+        max_count = std::max(max_count, count);
       }
-      require(cursor == total, "static_radial_partition did not cover [0, total)");
+      require(max_count - min_count <= 1U, "strided_radial_partition is not load-balanced");
+      for (std::size_t r = 0; r < total; ++r) {
+        require(hits[r] == 1U, "strided_radial_partition did not cover [0, total) exactly once");
+      }
     }
   }
 }
@@ -197,7 +212,7 @@ void test_ecp_bitwise_determinism_and_capacity() {
 
 int main() {
   try {
-    test_static_partition();
+    test_strided_partition();
     test_worker_exception_propagation();
     test_ecp_bitwise_determinism_and_capacity();
     std::cout << "test_ecp_cpu_threading passed\n";

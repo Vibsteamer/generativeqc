@@ -37,7 +37,10 @@ def relaxed_weights(
     host_reference: bool | None = None,
     cabs_frame_bar: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-    from ._f12_focal_projector import focal_cabs_projector, full_rank_cabs_overlap_bar
+    from ._f12_focal_projector import (
+        direct_full_rank_cabs_overlap_bar,
+        focal_cabs_projector,
+    )
 
     use_direct_full_rank = (
         cabs_frame_bar is not None
@@ -57,7 +60,7 @@ def relaxed_weights(
         )
     if use_direct_full_rank:
         assert cabs_frame_bar is not None
-        overlap_seed = full_rank_cabs_overlap_bar(
+        overlap_seed = direct_full_rank_cabs_overlap_bar(
             one.overlap, one.obs_ao_count, frame, cabs_frame_bar
         )
     else:

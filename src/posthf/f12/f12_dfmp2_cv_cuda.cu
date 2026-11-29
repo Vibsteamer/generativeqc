@@ -17,6 +17,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "response/resident_minres.hpp"
+
 #ifndef GQC_SINK_HOST_REFERENCE
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -44,13 +46,20 @@ constexpr Size kDefaultChunkBudgetBytes = Size(1024) << 20;
 constexpr Size kDefaultPairBudgetBytes = Size(2560) << 20;
 constexpr Size kDefaultJkBudgetBytes = Size(2800) << 20;
 
+// cuBLAS operation workspace of every Delta-CV handle. Without one, split-K GEMMs
+// (small outputs over long inner dimensions) serialize and level-1 reductions can fail
+// with CUBLAS_STATUS_ALLOC_FAILED on CUDA 12.9.
+constexpr Size kCublasWorkspaceBytes = Size(4) << 20;
+
 [[maybe_unused]] inline Size effective_budget(Size budget_bytes, Size default_bytes) {
   return budget_bytes > 0 ? budget_bytes : default_bytes;
 }
 
-// All entry points keep two device int flags alongside their FP64 storage.
+// All entry points keep two device int flags and one cuBLAS workspace alongside their
+// FP64 storage.
 [[maybe_unused]] Size workspace_after_fixed(Size cap_bytes, Size fixed_doubles) {
-  const Size fixed = sat_add(sat_mul(fixed_doubles, sizeof(double)), 2 * sizeof(int));
+  const Size fixed = sat_add(sat_add(sat_mul(fixed_doubles, sizeof(double)), 2 * sizeof(int)),
+                             kCublasWorkspaceBytes);
   return fixed < cap_bytes ? cap_bytes - fixed : 0;
 }
 
@@ -120,6 +129,235 @@ struct JkWorkspace {
     if (!std::isfinite(ptr[i])) return false;
   }
   return true;
+}
+
+inline bool fits_int(Size x) {
+  return x <= static_cast<Size>(std::numeric_limits<int>::max());
+}
+
+// CPHF solve statuses beyond the shared 0-9 codes. SciPy raises ValueError for the
+// first two; a non-finite recurrence scalar fails instead of iterating to maxiter.
+constexpr int kErrIndefinitePreconditioner = 10;
+constexpr int kErrNonSymmetricOperator = 11;
+constexpr int kErrNonFiniteKrylov = 12;
+
+// Dimensions of the CPHF operator. The unknowns of each active spin are its
+// virtual-occupied block; restricted operators act on the alpha block only.
+struct CphfDims {
+  bool do_a = false;
+  bool do_b = false;
+  int va = 0;
+  int vb = 0;
+  Size nn = 0;
+  Size vo_a = 0;
+  Size vo_b = 0;
+  Size active_vo = 0;
+  Size max_vo = 0;
+  Size max_oo = 0;
+  Size spins = 0;
+};
+
+[[maybe_unused]] bool cphf_dims(int q, int n, int oa, int ob, int restricted, CphfDims& d) {
+  if (q <= 0 || n <= 0 || oa < 0 || ob < 0 || oa >= n || ob >= n || (oa == 0 && ob == 0)) {
+    return false;
+  }
+  d.nn = Size(n) * n;
+  d.va = n - oa;
+  d.vb = n - ob;
+  d.vo_a = Size(d.va) * oa;
+  d.vo_b = Size(d.vb) * ob;
+  if (!fits_int(d.nn) || !fits_int(d.vo_a) || !fits_int(d.vo_b)) return false;
+  d.do_a = oa > 0;
+  d.do_b = !restricted && ob > 0;
+  d.active_vo = sat_add(d.do_a ? d.vo_a : 0, d.do_b ? d.vo_b : 0);
+  d.max_vo = std::max(d.do_a ? d.vo_a : Size(0), d.do_b ? d.vo_b : Size(0));
+  d.max_oo = std::max(d.do_a ? Size(oa) * oa : Size(0), d.do_b ? Size(ob) * ob : Size(0));
+  d.spins = Size(d.do_a) + Size(d.do_b);
+  return true;
+}
+
+// Charged device bytes of a fixed FP64 footprint plus `chunk` rows of `row_bytes`.
+[[maybe_unused]] Size charged_bytes(Size fixed_doubles, Size chunk, Size row_bytes) {
+  return sat_add(sat_add(sat_mul(fixed_doubles, sizeof(double)), 2 * sizeof(int)),
+                 sat_add(kCublasWorkspaceBytes, sat_mul(chunk, row_bytes)));
+}
+
+// Per Q row the operator holds each spin's VO block and charge, two exchange VO
+// blocks, one OO block, a J coefficient and a reduction weight; streaming adds
+// each spin's staged DF row.
+[[maybe_unused]] Size cphf_work_row_bytes(const CphfDims& d) {
+  const Size exchange = sat_add(sat_mul(2, d.max_vo), d.max_oo);
+  return sat_mul(sat_add(sat_add(d.active_vo, d.spins), sat_add(exchange, 2)), sizeof(double));
+}
+
+[[maybe_unused]] Size cphf_staged_row_bytes(const CphfDims& d) {
+  return sat_add(sat_mul(sat_mul(d.spins, d.nn), sizeof(double)), cphf_work_row_bytes(d));
+}
+
+[[maybe_unused]] Size cphf_q_limit(int q, int q_chunk) {
+  return Size(q_chunk > 0 ? std::min(q, q_chunk) : q);
+}
+
+struct CphfMatvecPlan {
+  int chunk = 0;
+  Size device_bytes = 0;
+};
+
+// Three resident VO matrices per spin (gap, trial, result) and staged Q chunks.
+[[maybe_unused]] CphfMatvecPlan plan_cphf_matvec(int q, int q_chunk, const CphfDims& d,
+                                                 Size budget_bytes) {
+  const Size cap = effective_budget(budget_bytes, kDefaultChunkBudgetBytes);
+  const Size fixed = sat_mul(3, d.active_vo);
+  const Size row = cphf_staged_row_bytes(d);
+  CphfMatvecPlan plan;
+  plan.chunk = static_cast<int>(std::min(workspace_after_fixed(cap, fixed) / row,
+                                         cphf_q_limit(q, q_chunk)));
+  plan.device_bytes = charged_bytes(fixed, Size(plan.chunk), row);
+  return plan;
+}
+
+// The resident MINRES keeps 9 Krylov slots, the gap and the preconditioner.
+constexpr Size kCphfSolveVectors = 11;
+
+struct CphfSolvePlan {
+  int resident_chunk = 0;  // 0 when the DF factors cannot stay resident
+  int streamed_chunk = 0;  // 0 when even the streamed operator does not fit
+  Size resident_bytes = 0;
+  Size streamed_bytes = 0;
+};
+
+// Resident: every spin's DF factors (q n^2) stay on the device for the whole
+// solve. Streamed: they are staged chunk by chunk for each operator action.
+[[maybe_unused]] CphfSolvePlan plan_cphf_solve(int q, int q_chunk, const CphfDims& d,
+                                               Size budget_bytes) {
+  const Size cap = effective_budget(budget_bytes, kDefaultChunkBudgetBytes);
+  const Size vectors = sat_mul(kCphfSolveVectors, d.active_vo);
+  const Size df = sat_mul(sat_mul(d.spins, Size(q)), d.nn);
+  const Size limit = cphf_q_limit(q, q_chunk);
+  const Size work_row = cphf_work_row_bytes(d);
+  const Size staged_row = cphf_staged_row_bytes(d);
+  CphfSolvePlan plan;
+  plan.resident_chunk = static_cast<int>(
+      std::min(workspace_after_fixed(cap, sat_add(vectors, df)) / work_row, limit));
+  plan.streamed_chunk =
+      static_cast<int>(std::min(workspace_after_fixed(cap, vectors) / staged_row, limit));
+  if (plan.resident_chunk > 0) {
+    plan.resident_bytes =
+        charged_bytes(sat_add(vectors, df), Size(plan.resident_chunk), work_row);
+  }
+  if (plan.streamed_chunk > 0) {
+    plan.streamed_bytes = charged_bytes(vectors, Size(plan.streamed_chunk), staged_row);
+  }
+  return plan;
+}
+
+// Layout of the diagnostics record written by gqc_f12_cv_cphf_solve_*.
+enum CphfSolveDiagnostic : int {
+  kDiagIstop = 0,
+  kDiagIterations,
+  kDiagInfo,
+  kDiagAnorm,
+  kDiagAcond,
+  kDiagRnorm,
+  kDiagYnorm,
+  kDiagArnorm,
+  kDiagBnorm,
+  kDiagTrueResidual,
+  kDiagResident,
+  kDiagChunk,
+  kDiagChunks,
+  kDiagApplies,
+  kDiagH2dBytes,
+  kDiagD2hBytes,
+  kDiagDeviceBytes,
+  kDiagCublasWorkspaceBytes,
+  kDiagResidencyReason,
+  kDiagStatus,
+  kDiagBeta1,
+  kDiagDimension,
+  kDiagMaxiter,
+  kDiagResidentBytes,
+  kCphfSolveDiagnostics,
+};
+
+// Why a solve streamed its DF factors instead of keeping them resident.
+enum CphfResidency : int {
+  kResidencyResident = 0,
+  kResidencyBudget = 1,
+  kResidencyAllocation = 2,
+};
+
+struct CphfSolveRecord {
+  double* out = nullptr;
+  double v[kCphfSolveDiagnostics] = {};
+
+  explicit CphfSolveRecord(double* diagnostics) : out(diagnostics) {
+    v[kDiagTrueResidual] = std::numeric_limits<double>::quiet_NaN();
+  }
+  void minres(const generativeqc::response::MinresResult& r) {
+    v[kDiagIstop] = static_cast<double>(static_cast<int>(r.stop));
+    v[kDiagIterations] = r.iterations;
+    v[kDiagInfo] = r.info;
+    v[kDiagAnorm] = r.anorm;
+    v[kDiagAcond] = r.acond;
+    v[kDiagRnorm] = r.rnorm;
+    v[kDiagYnorm] = r.ynorm;
+    v[kDiagArnorm] = r.arnorm;
+    v[kDiagBnorm] = r.bnorm;
+    v[kDiagBeta1] = r.beta1;
+  }
+  int finish(int status) {
+    v[kDiagStatus] = status;
+    if (out) std::copy(v, v + kCphfSolveDiagnostics, out);
+    return status;
+  }
+};
+
+[[maybe_unused]] int minres_status(const generativeqc::response::MinresResult& r) {
+  using generativeqc::response::MinresBreakdown;
+  switch (r.breakdown) {
+    case MinresBreakdown::none:
+      return 0;
+    case MinresBreakdown::indefinite_preconditioner:
+      return kErrIndefinitePreconditioner;
+    case MinresBreakdown::non_symmetric_operator:
+      return kErrNonSymmetricOperator;
+    case MinresBreakdown::non_finite_scalar:
+      return kErrNonFiniteKrylov;
+  }
+  return kErrInternal;
+}
+
+// Shared argument validation of the CPHF solve ABI; restricted solves need an
+// occupied alpha block.
+[[maybe_unused]] bool valid_cphf_solve(int q, int n, int oa, int ob, int restricted, int q_chunk,
+                                       int maxiter, double rtol, double gap_floor,
+                                       const double* df_a, const double* df_b,
+                                       const double* gap_a, const double* gap_b,
+                                       const double* rhs, const double* solution, CphfDims& d) {
+  if (!cphf_dims(q, n, oa, ob, restricted, d) || (restricted && oa == 0)) return false;
+  if (!fits_int(d.active_vo) || q_chunk < 0 || maxiter < 1) return false;
+  if (!(rtol >= 0.0) || !std::isfinite(rtol) || !(gap_floor > 0.0) || !std::isfinite(gap_floor)) {
+    return false;
+  }
+  if (!rhs || !solution) return false;
+  if (d.do_a && (!df_a || !gap_a)) return false;
+  if (d.do_b && (!df_b || !gap_b)) return false;
+  return true;
+}
+
+// M = 1 / max(|gap|, floor), elementwise as numpy evaluates it.
+[[maybe_unused]] std::vector<double> cphf_inverse_gap(const CphfDims& d, const double* gap_a,
+                                                      const double* gap_b, double gap_floor) {
+  std::vector<double> inv(d.active_vo);
+  Size k = 0;
+  if (d.do_a) {
+    for (Size i = 0; i < d.vo_a; ++i) inv[k++] = 1.0 / std::max(std::fabs(gap_a[i]), gap_floor);
+  }
+  if (d.do_b) {
+    for (Size i = 0; i < d.vo_b; ++i) inv[k++] = 1.0 / std::max(std::fabs(gap_b[i]), gap_floor);
+  }
+  return inv;
 }
 
 #ifdef GQC_SINK_HOST_REFERENCE
@@ -617,6 +855,169 @@ void accumulate_rhf_spatial_host(
   fc_spin_e[2] = e_ss_fc;
 }
 
+struct CphfHostScratch {
+  std::vector<double> kv_a, ki_a, kv_b, ki_b;
+  CphfHostScratch(int oa, int ob, int va, int vb, int restricted)
+      : kv_a(oa > 0 ? Size(va) * oa : 1), ki_a(oa > 0 ? Size(oa) * oa : 1),
+        kv_b((!restricted && ob > 0) ? Size(vb) * ob : 1),
+        ki_b((!restricted && ob > 0) ? Size(ob) * ob : 1) {}
+};
+
+// out = gap * trial + sum_a [ j_coeff[a] vo[a] - (vv[a] t) oo[a]^T - vo[a] (vo[a]^T t) ]
+// for validated, finite inputs.
+void cphf_apply_host(int q, int n, int oa, int ob, int restricted,
+                     const double* df_a, const double* df_b,
+                     const double* gap_a, const double* gap_b,
+                     const double* trial_a, const double* trial_b,
+                     double* out_a, double* out_b, CphfHostScratch& w) {
+  const Size nn = Size(n) * n;
+  const int va = n - oa;
+  const int vb = n - ob;
+  if (oa > 0) {
+    for (int idx = 0; idx < va * oa; ++idx) {
+      out_a[idx] = gap_a[idx] * trial_a[idx];
+    }
+  }
+  if (!restricted && ob > 0) {
+    for (int idx = 0; idx < vb * ob; ++idx) {
+      out_b[idx] = gap_b[idx] * trial_b[idx];
+    }
+  }
+
+  for (int a = 0; a < q; ++a) {
+    double ch_a = 0.0;
+    double ch_b = 0.0;
+
+    if (oa > 0) {
+      const double* df_sl = df_a + Size(a) * nn;
+      const double* vo = df_sl + Size(oa) * n;  // [va, oa] with stride n
+      for (int r = 0; r < va; ++r) {
+        const double* vo_r = vo + Size(r) * n;
+        const double* tr_r = trial_a + Size(r) * oa;
+        for (int i = 0; i < oa; ++i) ch_a += vo_r[i] * tr_r[i];
+      }
+    }
+    if (!restricted && ob > 0) {
+      const double* df_sl = df_b + Size(a) * nn;
+      const double* vo = df_sl + Size(ob) * n;  // [vb, ob] with stride n
+      for (int r = 0; r < vb; ++r) {
+        const double* vo_r = vo + Size(r) * n;
+        const double* tr_r = trial_b + Size(r) * ob;
+        for (int i = 0; i < ob; ++i) ch_b += vo_r[i] * tr_r[i];
+      }
+    }
+
+    const double j_coeff = restricted ? (4.0 * ch_a) : (2.0 * (ch_a + ch_b));
+
+    if (oa > 0) {
+      const double* df_sl = df_a + Size(a) * nn;
+      const double* oo = df_sl;                         // [oa, oa] stride n
+      const double* vo = df_sl + Size(oa) * n;          // [va, oa] stride n
+      const double* vv = df_sl + Size(oa) * n + oa;     // [va, va] stride n
+
+      // + j_coeff * vo
+      for (int r = 0; r < va; ++r) {
+        const double* vo_r = vo + Size(r) * n;
+        double* out_r = out_a + Size(r) * oa;
+        for (int i = 0; i < oa; ++i) out_r[i] += j_coeff * vo_r[i];
+      }
+      // kv[a, j] = sum_b vv[a, b] * trial[b, j]
+      rm_gemm_host(false, false, va, oa, va, 1.0, vv, n, trial_a, oa, 0.0, w.kv_a.data(), oa);
+      // out[a, i] -= sum_j kv[a, j] * oo[i, j]
+      rm_gemm_host(false, true, va, oa, oa, -1.0, w.kv_a.data(), oa, oo, n, 1.0, out_a, oa);
+      // ki[i, j] = sum_b vo[b, i] * trial[b, j]
+      rm_gemm_host(true, false, oa, oa, va, 1.0, vo, n, trial_a, oa, 0.0, w.ki_a.data(), oa);
+      // out[a, i] -= sum_j vo[a, j] * ki[i, j]
+      rm_gemm_host(false, true, va, oa, oa, -1.0, vo, n, w.ki_a.data(), oa, 1.0, out_a, oa);
+    }
+
+    if (!restricted && ob > 0) {
+      const double* df_sl = df_b + Size(a) * nn;
+      const double* oo = df_sl;
+      const double* vo = df_sl + Size(ob) * n;
+      const double* vv = df_sl + Size(ob) * n + ob;
+
+      for (int r = 0; r < vb; ++r) {
+        const double* vo_r = vo + Size(r) * n;
+        double* out_r = out_b + Size(r) * ob;
+        for (int i = 0; i < ob; ++i) out_r[i] += j_coeff * vo_r[i];
+      }
+      rm_gemm_host(false, false, vb, ob, vb, 1.0, vv, n, trial_b, ob, 0.0, w.kv_b.data(), ob);
+      rm_gemm_host(false, true, vb, ob, ob, -1.0, w.kv_b.data(), ob, oo, n, 1.0, out_b, ob);
+      rm_gemm_host(true, false, ob, ob, vb, 1.0, vo, n, trial_b, ob, 0.0, w.ki_b.data(), ob);
+      rm_gemm_host(false, true, vb, ob, ob, -1.0, vo, n, w.ki_b.data(), ob, 1.0, out_b, ob);
+    }
+  }
+}
+
+// Host Krylov vectors with numpy's elementwise rounding (separate multiply and add).
+class HostCphfMinresBackend {
+ public:
+  HostCphfMinresBackend(int q, int n, int oa, int ob, int restricted, const CphfDims& d,
+                        const double* df_a, const double* df_b, const double* gap_a,
+                        const double* gap_b, const double* inv, std::vector<double>& slots)
+      : q_(q), n_(n), oa_(oa), ob_(ob), restricted_(restricted), d_(d), df_a_(df_a),
+        df_b_(df_b), gap_a_(gap_a), gap_b_(gap_b), inv_(inv), slots_(slots),
+        r_(d.active_vo), scratch_(oa, ob, d.va, d.vb, restricted) {}
+
+  [[nodiscard]] std::size_t dimension() const { return static_cast<std::size_t>(r_); }
+  [[nodiscard]] Size applies() const { return applies_; }
+
+  void zero(std::size_t slot) { std::fill(at(slot), at(slot) + r_, 0.0); }
+  void copy(std::size_t dst, std::size_t src) { std::copy(at(src), at(src) + r_, at(dst)); }
+  void scale(std::size_t slot, double alpha) {
+    double* x = at(slot);
+    for (Size i = 0; i < r_; ++i) x[i] = alpha * x[i];
+  }
+  void axpy(std::size_t dst, double alpha, std::size_t src) {
+    double* y = at(dst);
+    const double* x = at(src);
+    for (Size i = 0; i < r_; ++i) {
+      const double t = alpha * x[i];
+      y[i] = y[i] + t;
+    }
+  }
+  double dot(std::size_t left, std::size_t right) {
+    const double* x = at(left);
+    const double* y = at(right);
+    double sum = 0.0;
+    for (Size i = 0; i < r_; ++i) {
+      const double t = x[i] * y[i];
+      sum = sum + t;
+    }
+    return sum;
+  }
+  double norm(std::size_t slot) { return std::sqrt(dot(slot, slot)); }
+  void apply(std::size_t dst, std::size_t src) {
+    const Size offset_b = d_.do_a ? d_.vo_a : 0;
+    const double* t = at(src);
+    double* out = at(dst);
+    cphf_apply_host(q_, n_, oa_, ob_, restricted_, df_a_, df_b_, gap_a_, gap_b_, t,
+                    t + offset_b, out, out + offset_b, scratch_);
+    ++applies_;
+  }
+  void precondition(std::size_t dst, std::size_t src) {
+    const double* x = at(src);
+    double* y = at(dst);
+    for (Size i = 0; i < r_; ++i) y[i] = x[i] * inv_[i];
+  }
+
+ private:
+  double* at(std::size_t slot) { return slots_.data() + Size(slot) * r_; }
+
+  int q_, n_, oa_, ob_, restricted_;
+  CphfDims d_;
+  const double* df_a_;
+  const double* df_b_;
+  const double* gap_a_;
+  const double* gap_b_;
+  const double* inv_;
+  std::vector<double>& slots_;
+  Size r_;
+  CphfHostScratch scratch_;
+  Size applies_ = 0;
+};
+
 #else  // !GQC_SINK_HOST_REFERENCE
 
 struct CudaStream {
@@ -632,20 +1033,38 @@ struct CudaStream {
 
 struct CublasHandle {
   cublasHandle_t handle = nullptr;
+  void* workspace = nullptr;
   CublasHandle() = default;
   CublasHandle(const CublasHandle&) = delete;
   CublasHandle& operator=(const CublasHandle&) = delete;
   ~CublasHandle() {
     if (handle) cublasDestroy(handle);
+    if (workspace) cudaFree(workspace);
   }
+  // The workspace bytes are part of every admission (workspace_after_fixed).
   cublasStatus_t init(cudaStream_t stream) {
     cublasStatus_t s = cublasCreate(&handle);
     if (s != CUBLAS_STATUS_SUCCESS) return s;
+    // cublasSetStream resets the handle to the default workspace pool, so the
+    // budgeted workspace must be bound after it.
     s = cublasSetStream(handle, stream);
     if (s != CUBLAS_STATUS_SUCCESS) return s;
-    return cublasSetWorkspace(handle, nullptr, 0);
+    if (cudaMalloc(&workspace, kCublasWorkspaceBytes) != cudaSuccess) {
+      workspace = nullptr;
+      return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    return cublasSetWorkspace(handle, workspace, kCublasWorkspaceBytes);
   }
 };
+
+// 0 on success, kErrOom when the budgeted cuBLAS workspace cannot be allocated,
+// and 3 for any other CUDA or cuBLAS initialization failure.
+inline int init_stream_and_blas(CudaStream& cs, CublasHandle& ch) {
+  if (cs.init() != cudaSuccess) return 3;
+  const cublasStatus_t s = ch.init(cs.stream);
+  if (s == CUBLAS_STATUS_ALLOC_FAILED) return kErrOom;
+  return s == CUBLAS_STATUS_SUCCESS ? 0 : 3;
+}
 
 template <typename T>
 struct DeviceBuf {
@@ -677,10 +1096,6 @@ struct DeviceBuf {
 
 using DoubleBuf = DeviceBuf<double>;
 using IntBuf = DeviceBuf<int>;
-
-inline bool fits_int(Size x) {
-  return x <= static_cast<Size>(std::numeric_limits<int>::max());
-}
 
 inline unsigned grid_for_cap(Size n, unsigned blk = 256) {
   if (n == 0) return 0;
@@ -1638,6 +2053,243 @@ bool accumulate_rhf_spatial_gpu(
   return cudaStreamSynchronize(stream) == cudaSuccess;
 }
 
+// DF terms of the CPHF operator, Q chunk by Q chunk:
+//   out += sum_a [ j_coeff[a] vo[a] - (vv[a] t) oo[a]^T - vo[a] (vo[a]^T t) ]
+// The matvec and both solve paths run this same sequence; DF rows are staged
+// from host memory or addressed in a device-resident copy.
+struct CphfChunkOperator {
+  CphfDims d;
+  int q = 0;
+  int n = 0;
+  int oa = 0;
+  int ob = 0;
+  int restricted = 0;
+  int chunk = 0;
+  DoubleBuf df_a_ch, df_b_ch, vo_a, vo_b, ch_a, ch_b, jcoeff, kv, ki, tmp_vo, ones;
+
+  CphfChunkOperator(const CphfDims& dims, int aux, int nbf, int occ_a, int occ_b, int restrict_,
+                    int rows)
+      : d(dims), q(aux), n(nbf), oa(occ_a), ob(occ_b), restricted(restrict_), chunk(rows) {}
+
+  [[nodiscard]] Size chunks() const { return (Size(q) + Size(chunk) - 1) / Size(chunk); }
+
+  int allocate(bool staged, cudaStream_t s) {
+    const Size c = Size(chunk);
+    if ((d.do_a && ((staged && df_a_ch.alloc(c * d.nn) != cudaSuccess) ||
+                    vo_a.alloc(c * d.vo_a) != cudaSuccess || ch_a.alloc(c) != cudaSuccess)) ||
+        (d.do_b && ((staged && df_b_ch.alloc(c * d.nn) != cudaSuccess) ||
+                    vo_b.alloc(c * d.vo_b) != cudaSuccess || ch_b.alloc(c) != cudaSuccess)) ||
+        jcoeff.alloc(c) != cudaSuccess || kv.alloc(c * d.max_vo) != cudaSuccess ||
+        ki.alloc(c * d.max_oo) != cudaSuccess || tmp_vo.alloc(c * d.max_vo) != cudaSuccess ||
+        ones.alloc(c) != cudaSuccess) {
+      return kErrOom;
+    }
+    std::vector<double> host_ones(chunk, 1.0);
+    return h2d_async(ones.ptr, host_ones.data(), c, s) ? 0 : 5;
+  }
+
+  void release() {
+    for (DoubleBuf* b : {&df_a_ch, &df_b_ch, &vo_a, &vo_b, &ch_a, &ch_b, &jcoeff, &kv, &ki,
+                         &tmp_vo, &ones}) {
+      b->reset();
+    }
+  }
+
+  bool spin_terms(cublasHandle_t h, int actual, int occ, int vir, const double* d_df_ch,
+                  const double* d_vo, const double* d_trial, double* d_out) const {
+    const Size vo = Size(vir) * occ;
+    const Size oo = Size(occ) * occ;
+    // + sum_a j_coeff[a] * vo[a]
+    if (rm_gemm(h, true, false, 1, static_cast<int>(vo), actual, 1.0,
+                jcoeff.ptr, 1, d_vo, static_cast<int>(vo),
+                1.0, d_out, static_cast<int>(vo)) != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    // kv[a] = vv[a] @ trial; out -= sum_a kv[a] @ oo[a]^T
+    if (rm_gemm_batched(h, false, false, vir, occ, vir, 1.0,
+                        d_df_ch + Size(occ) * n + occ, n, static_cast<long long>(d.nn),
+                        d_trial, occ, 0,
+                        0.0, kv.ptr, occ, static_cast<long long>(vo),
+                        actual) != CUBLAS_STATUS_SUCCESS ||
+        rm_gemm_batched(h, false, true, vir, occ, occ, 1.0,
+                        kv.ptr, occ, static_cast<long long>(vo),
+                        d_df_ch, n, static_cast<long long>(d.nn),
+                        0.0, tmp_vo.ptr, occ, static_cast<long long>(vo),
+                        actual) != CUBLAS_STATUS_SUCCESS ||
+        rm_gemm(h, false, false, 1, static_cast<int>(vo), actual, -1.0,
+                ones.ptr, actual, tmp_vo.ptr, static_cast<int>(vo),
+                1.0, d_out, static_cast<int>(vo)) != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    // ki[a] = vo[a]^T @ trial; out -= sum_a vo[a] @ ki[a]^T
+    if (rm_gemm_batched(h, true, false, occ, occ, vir, 1.0,
+                        d_vo, occ, static_cast<long long>(vo),
+                        d_trial, occ, 0,
+                        0.0, ki.ptr, occ, static_cast<long long>(oo),
+                        actual) != CUBLAS_STATUS_SUCCESS ||
+        rm_gemm_batched(h, false, true, vir, occ, occ, 1.0,
+                        d_vo, occ, static_cast<long long>(vo),
+                        ki.ptr, occ, static_cast<long long>(oo),
+                        0.0, tmp_vo.ptr, occ, static_cast<long long>(vo),
+                        actual) != CUBLAS_STATUS_SUCCESS ||
+        rm_gemm(h, false, false, 1, static_cast<int>(vo), actual, -1.0,
+                ones.ptr, actual, tmp_vo.ptr, static_cast<int>(vo),
+                1.0, d_out, static_cast<int>(vo)) != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    return true;
+  }
+
+  // Adds the DF terms into out. `df_a`/`df_b` are host arrays when staged and device
+  // arrays otherwise; a non-null `bad` flags non-finite DF rows. Returns 0 or the
+  // copy (5), launch (6) or cuBLAS (7) status.
+  int accumulate(cublasHandle_t h, cudaStream_t s, bool staged, const double* df_a,
+                 const double* df_b, int* bad, const double* trial_a, const double* trial_b,
+                 double* out_a, double* out_b) const {
+    for (Size q0 = 0; q0 < Size(q); q0 += Size(chunk)) {
+      const int actual = static_cast<int>(std::min(Size(chunk), Size(q) - q0));
+      const double* dfa = nullptr;
+      const double* dfb = nullptr;
+      if (d.do_a) {
+        dfa = df_a + q0 * d.nn;
+        if (staged) {
+          if (!h2d_async(df_a_ch.ptr, dfa, Size(actual) * d.nn, s)) return 5;
+          dfa = df_a_ch.ptr;
+        }
+        if (bad && !check_finite_gpu(dfa, Size(actual) * d.nn, bad, s)) return 5;
+        k_extract_subblock<<<grid_for_cap(Size(actual) * d.vo_a), 256, 0, s>>>(
+            actual, d.va, oa, oa, 0, n, dfa, vo_a.ptr);
+        if (!launch_ok()) return 6;
+        if (rm_gemm(h, false, false, actual, 1, static_cast<int>(d.vo_a), 1.0,
+                    vo_a.ptr, static_cast<int>(d.vo_a), trial_a, 1,
+                    0.0, ch_a.ptr, 1) != CUBLAS_STATUS_SUCCESS) {
+          return 7;
+        }
+      }
+      if (d.do_b) {
+        dfb = df_b + q0 * d.nn;
+        if (staged) {
+          if (!h2d_async(df_b_ch.ptr, dfb, Size(actual) * d.nn, s)) return 5;
+          dfb = df_b_ch.ptr;
+        }
+        if (bad && !check_finite_gpu(dfb, Size(actual) * d.nn, bad, s)) return 5;
+        k_extract_subblock<<<grid_for_cap(Size(actual) * d.vo_b), 256, 0, s>>>(
+            actual, d.vb, ob, ob, 0, n, dfb, vo_b.ptr);
+        if (!launch_ok()) return 6;
+        if (rm_gemm(h, false, false, actual, 1, static_cast<int>(d.vo_b), 1.0,
+                    vo_b.ptr, static_cast<int>(d.vo_b), trial_b, 1,
+                    0.0, ch_b.ptr, 1) != CUBLAS_STATUS_SUCCESS) {
+          return 7;
+        }
+      }
+
+      k_cphf_jcoeff<<<grid_for_cap(static_cast<Size>(actual)), 256, 0, s>>>(
+          actual, restricted, d.do_a ? ch_a.ptr : nullptr, d.do_b ? ch_b.ptr : nullptr,
+          jcoeff.ptr);
+      if (!launch_ok()) return 6;
+
+      if (d.do_a && !spin_terms(h, actual, oa, d.va, dfa, vo_a.ptr, trial_a, out_a)) return 7;
+      if (d.do_b && !spin_terms(h, actual, ob, d.vb, dfb, vo_b.ptr, trial_b, out_b)) return 7;
+    }
+    return 0;
+  }
+};
+
+// A device failure inside the MINRES backend, carrying the ABI status.
+struct CphfDeviceFailure {
+  int status;
+};
+
+// Resident Krylov vectors for the shared MINRES controller. Slots are contiguous
+// r-vectors; UHF vectors hold the alpha block followed by the beta block.
+class CudaCphfMinresBackend {
+ public:
+  CudaCphfMinresBackend(cublasHandle_t h, cudaStream_t s, CphfChunkOperator& op, double* slots,
+                        const double* gap, const double* inv, bool staged, const double* df_a,
+                        const double* df_b, int* bad)
+      : h_(h), s_(s), op_(op), slots_(slots), gap_(gap), inv_(inv), staged_(staged),
+        df_a_(df_a), df_b_(df_b), bad_(bad), r_(op.d.active_vo) {}
+
+  [[nodiscard]] std::size_t dimension() const { return static_cast<std::size_t>(r_); }
+  [[nodiscard]] Size applies() const { return applies_; }
+  [[nodiscard]] Size h2d_bytes() const { return h2d_bytes_; }
+
+  void zero(std::size_t slot) {
+    if (cudaMemsetAsync(at(slot), 0, r_ * sizeof(double), s_) != cudaSuccess) fail(5);
+  }
+  void copy(std::size_t dst, std::size_t src) {
+    if (cudaMemcpyAsync(at(dst), at(src), r_ * sizeof(double), cudaMemcpyDeviceToDevice, s_) !=
+        cudaSuccess) {
+      fail(5);
+    }
+  }
+  void scale(std::size_t slot, double alpha) {
+    if (cublasDscal(h_, static_cast<int>(r_), &alpha, at(slot), 1) != CUBLAS_STATUS_SUCCESS) {
+      fail(7);
+    }
+  }
+  void axpy(std::size_t dst, double alpha, std::size_t src) {
+    if (cublasDaxpy(h_, static_cast<int>(r_), &alpha, at(src), 1, at(dst), 1) !=
+        CUBLAS_STATUS_SUCCESS) {
+      fail(7);
+    }
+  }
+  double dot(std::size_t left, std::size_t right) {
+    double result = 0.0;
+    if (cublasDdot(h_, static_cast<int>(r_), at(left), 1, at(right), 1, &result) !=
+        CUBLAS_STATUS_SUCCESS) {
+      fail(7);
+    }
+    return result;
+  }
+  double norm(std::size_t slot) { return std::sqrt(dot(slot, slot)); }
+  void apply(std::size_t dst, std::size_t src) {
+    const double* trial = at(src);
+    double* out = at(dst);
+    k_mul_elemwise<<<grid_for_cap(r_), 256, 0, s_>>>(r_, gap_, trial, out);
+    if (!launch_ok()) fail(6);
+    const Size offset_b = op_.d.do_a ? op_.d.vo_a : 0;
+    // Staged DF rows are checked during the first action; resident ones at upload.
+    int* bad = staged_ && applies_ == 0 ? bad_ : nullptr;
+    if (const int rc = op_.accumulate(h_, s_, staged_, df_a_, df_b_, bad, trial,
+                                      trial + offset_b, out, out + offset_b)) {
+      fail(rc);
+    }
+    if (staged_) h2d_bytes_ += sat_mul(sat_mul(op_.d.spins, Size(op_.q)), op_.d.nn * sizeof(double));
+    if (bad) {
+      int flag = 0;
+      if (cudaMemcpyAsync(&flag, bad_, sizeof(int), cudaMemcpyDeviceToHost, s_) != cudaSuccess ||
+          cudaStreamSynchronize(s_) != cudaSuccess) {
+        fail(8);
+      }
+      if (flag) fail(1);
+    }
+    ++applies_;
+  }
+  void precondition(std::size_t dst, std::size_t src) {
+    k_mul_elemwise<<<grid_for_cap(r_), 256, 0, s_>>>(r_, at(src), inv_, at(dst));
+    if (!launch_ok()) fail(6);
+  }
+
+ private:
+  [[noreturn]] static void fail(int status) { throw CphfDeviceFailure{status}; }
+  double* at(std::size_t slot) const { return slots_ + Size(slot) * r_; }
+
+  cublasHandle_t h_;
+  cudaStream_t s_;
+  CphfChunkOperator& op_;
+  double* slots_;
+  const double* gap_;
+  const double* inv_;
+  bool staged_;
+  const double* df_a_;
+  const double* df_b_;
+  int* bad_;
+  Size r_;
+  Size applies_ = 0;
+  Size h2d_bytes_ = 0;
+};
+
 #endif  // GQC_SINK_HOST_REFERENCE
 
 }  // namespace
@@ -2187,86 +2839,9 @@ int gqc_f12_cv_cphf_matvec_host_reference(
   const int chunk = std::max(1, std::min(q, q_chunk > 0 ? q_chunk : q));
   (void)chunk;
 
-  if (oa > 0) {
-    for (int idx = 0; idx < va * oa; ++idx) {
-      out_a[idx] = gap_a[idx] * trial_a[idx];
-    }
-  }
-  if (!restricted && ob > 0) {
-    for (int idx = 0; idx < vb * ob; ++idx) {
-      out_b[idx] = gap_b[idx] * trial_b[idx];
-    }
-  }
-
-  std::vector<double> kv_a(oa > 0 ? Size(va) * oa : 1);
-  std::vector<double> ki_a(oa > 0 ? Size(oa) * oa : 1);
-  std::vector<double> kv_b((!restricted && ob > 0) ? Size(vb) * ob : 1);
-  std::vector<double> ki_b((!restricted && ob > 0) ? Size(ob) * ob : 1);
-
-  for (int a = 0; a < q; ++a) {
-    double ch_a = 0.0;
-    double ch_b = 0.0;
-
-    if (oa > 0) {
-      const double* df_sl = df_a + Size(a) * nn;
-      const double* vo = df_sl + Size(oa) * n;  // [va, oa] with stride n
-      for (int r = 0; r < va; ++r) {
-        const double* vo_r = vo + Size(r) * n;
-        const double* tr_r = trial_a + Size(r) * oa;
-        for (int i = 0; i < oa; ++i) ch_a += vo_r[i] * tr_r[i];
-      }
-    }
-    if (!restricted && ob > 0) {
-      const double* df_sl = df_b + Size(a) * nn;
-      const double* vo = df_sl + Size(ob) * n;  // [vb, ob] with stride n
-      for (int r = 0; r < vb; ++r) {
-        const double* vo_r = vo + Size(r) * n;
-        const double* tr_r = trial_b + Size(r) * ob;
-        for (int i = 0; i < ob; ++i) ch_b += vo_r[i] * tr_r[i];
-      }
-    }
-
-    const double j_coeff = restricted ? (4.0 * ch_a) : (2.0 * (ch_a + ch_b));
-
-    if (oa > 0) {
-      const double* df_sl = df_a + Size(a) * nn;
-      const double* oo = df_sl;                         // [oa, oa] stride n
-      const double* vo = df_sl + Size(oa) * n;          // [va, oa] stride n
-      const double* vv = df_sl + Size(oa) * n + oa;     // [va, va] stride n
-
-      // + j_coeff * vo
-      for (int r = 0; r < va; ++r) {
-        const double* vo_r = vo + Size(r) * n;
-        double* out_r = out_a + Size(r) * oa;
-        for (int i = 0; i < oa; ++i) out_r[i] += j_coeff * vo_r[i];
-      }
-      // kv[a, j] = sum_b vv[a, b] * trial[b, j]
-      rm_gemm_host(false, false, va, oa, va, 1.0, vv, n, trial_a, oa, 0.0, kv_a.data(), oa);
-      // out[a, i] -= sum_j kv[a, j] * oo[i, j]
-      rm_gemm_host(false, true, va, oa, oa, -1.0, kv_a.data(), oa, oo, n, 1.0, out_a, oa);
-      // ki[i, j] = sum_b vo[b, i] * trial[b, j]
-      rm_gemm_host(true, false, oa, oa, va, 1.0, vo, n, trial_a, oa, 0.0, ki_a.data(), oa);
-      // out[a, i] -= sum_j vo[a, j] * ki[i, j]
-      rm_gemm_host(false, true, va, oa, oa, -1.0, vo, n, ki_a.data(), oa, 1.0, out_a, oa);
-    }
-
-    if (!restricted && ob > 0) {
-      const double* df_sl = df_b + Size(a) * nn;
-      const double* oo = df_sl;
-      const double* vo = df_sl + Size(ob) * n;
-      const double* vv = df_sl + Size(ob) * n + ob;
-
-      for (int r = 0; r < vb; ++r) {
-        const double* vo_r = vo + Size(r) * n;
-        double* out_r = out_b + Size(r) * ob;
-        for (int i = 0; i < ob; ++i) out_r[i] += j_coeff * vo_r[i];
-      }
-      rm_gemm_host(false, false, vb, ob, vb, 1.0, vv, n, trial_b, ob, 0.0, kv_b.data(), ob);
-      rm_gemm_host(false, true, vb, ob, ob, -1.0, kv_b.data(), ob, oo, n, 1.0, out_b, ob);
-      rm_gemm_host(true, false, ob, ob, vb, 1.0, vo, n, trial_b, ob, 0.0, ki_b.data(), ob);
-      rm_gemm_host(false, true, vb, ob, ob, -1.0, vo, n, ki_b.data(), ob, 1.0, out_b, ob);
-    }
-  }
+  CphfHostScratch scratch(oa, ob, va, vb, restricted);
+  cphf_apply_host(q, n, oa, ob, restricted, df_a, df_b, gap_a, gap_b, trial_a, trial_b, out_a,
+                  out_b, scratch);
 
   if (oa > 0 && !all_finite(out_a, Size(va) * oa)) return 2;
   if (!restricted && ob > 0 && !all_finite(out_b, Size(vb) * ob)) return 2;
@@ -2277,6 +2852,61 @@ int gqc_f12_cv_cphf_matvec_host_reference(
     return kErrOom;
   } catch (...) {
     return kErrInternal;
+  }
+}
+
+int gqc_f12_cv_cphf_solve_host_reference(
+    int q, int n, int oa, int ob, int restricted, int q_chunk, int maxiter,
+    std::uint64_t budget_bytes, double rtol, double gap_floor,
+    const double* df_a, const double* df_b,
+    const double* gap_a, const double* gap_b,
+    const double* rhs, double* solution, double* diagnostics) {
+  CphfSolveRecord record(diagnostics);
+  try {
+  using generativeqc::response::kMinresRhsSlot;
+  using generativeqc::response::kMinresSolutionSlot;
+  using generativeqc::response::kMinresVectorSlots;
+  (void)budget_bytes;
+  CphfDims d;
+  if (!valid_cphf_solve(q, n, oa, ob, restricted, q_chunk, maxiter, rtol, gap_floor, df_a, df_b,
+                        gap_a, gap_b, rhs, solution, d)) {
+    return record.finish(1);
+  }
+  const Size r = d.active_vo;
+  record.v[kDiagDimension] = static_cast<double>(r);
+  record.v[kDiagMaxiter] = maxiter;
+  record.v[kDiagResident] = 1.0;
+  record.v[kDiagChunk] = q;
+  record.v[kDiagChunks] = 1.0;
+  if ((d.do_a && (!all_finite(df_a, Size(q) * d.nn) || !all_finite(gap_a, d.vo_a))) ||
+      (d.do_b && (!all_finite(df_b, Size(q) * d.nn) || !all_finite(gap_b, d.vo_b))) ||
+      !all_finite(rhs, r)) {
+    return record.finish(1);
+  }
+  const std::vector<double> inv = cphf_inverse_gap(d, gap_a, gap_b, gap_floor);
+  std::vector<double> slots(kMinresVectorSlots * r);
+  std::copy(rhs, rhs + r, slots.begin() + kMinresRhsSlot * r);
+  HostCphfMinresBackend backend(q, n, oa, ob, restricted, d, df_a, df_b, gap_a, gap_b,
+                                inv.data(), slots);
+  const auto finish_with = [&](int status) {
+    record.v[kDiagApplies] = static_cast<double>(backend.applies());
+    return record.finish(status);
+  };
+  const auto result = generativeqc::response::solve_minres_resident(
+      backend, generativeqc::response::MinresOptions{rtol, maxiter});
+  record.minres(result);
+  if (const int status = minres_status(result)) return finish_with(status);
+  record.v[kDiagTrueResidual] = generativeqc::response::minres_true_residual(backend, 2);
+  const double* x = slots.data() + kMinresSolutionSlot * r;
+  if (!all_finite(x, r) || !std::isfinite(record.v[kDiagTrueResidual])) return finish_with(2);
+  std::copy(x, x + r, solution);
+  return finish_with(0);
+  } catch (const std::bad_alloc&) {
+    return record.finish(kErrOom);
+  } catch (const std::length_error&) {
+    return record.finish(kErrOom);
+  } catch (...) {
+    return record.finish(kErrInternal);
   }
 }
 
@@ -2492,7 +3122,7 @@ int gqc_f12_cv_df_jk_fock_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -2627,7 +3257,7 @@ int gqc_f12_cv_mp2_factors_fwd_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -2739,7 +3369,7 @@ int gqc_f12_cv_mp2_factors_rev_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -2948,7 +3578,7 @@ int gqc_f12_cv_mp2_pairs_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -3207,7 +3837,7 @@ int gqc_f12_cv_jk_mo_fock_fwd_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -3468,7 +4098,7 @@ int gqc_f12_cv_jk_fock_pullback_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -3868,38 +4498,19 @@ int gqc_f12_cv_cphf_matvec_cuda(
     const double* trial_a, const double* trial_b,
     double* out_a, double* out_b) {
   try {
-  if (q <= 0 || n <= 0 || oa < 0 || ob < 0 || oa >= n || ob >= n || (oa == 0 && ob == 0)) return 1;
-  if (oa > 0 && (!df_a || !gap_a || !trial_a || !out_a)) return 1;
-  if (!restricted && ob > 0 && (!df_b || !gap_b || !trial_b || !out_b)) return 1;
+  CphfDims d;
+  if (!cphf_dims(q, n, oa, ob, restricted, d)) return 1;
+  if (d.do_a && (!df_a || !gap_a || !trial_a || !out_a)) return 1;
+  if (d.do_b && (!df_b || !gap_b || !trial_b || !out_b)) return 1;
+  const Size vo_a = d.vo_a;
+  const Size vo_b = d.vo_b;
 
-  const Size nn = Size(n) * n;
-  const int va = n - oa;
-  const int vb = n - ob;
-  const Size vo_a = Size(va) * oa;
-  const Size vo_b = Size(vb) * ob;
-  if (!fits_int(nn) || !fits_int(vo_a) || !fits_int(vo_b)) return 1;
-
-  const bool do_a = (oa > 0);
-  const bool do_b = (!restricted && ob > 0);
-
-  const Size active_vo = sat_add(do_a ? vo_a : 0, do_b ? vo_b : 0);
-  const Size max_vo = std::max(do_a ? vo_a : Size(0), do_b ? vo_b : Size(0));
-  const Size max_oo = std::max(do_a ? Size(oa) * oa : Size(0), do_b ? Size(ob) * ob : Size(0));
-  const Size spins = Size(do_a) + Size(do_b);
-  // Three resident VO matrices per spin (gap, trial, result). A streamed row
-  // holds each spin's DF, VO and charge, two exchange VO blocks, OO and two scalars.
-  const Size cap = effective_budget(budget_bytes, kDefaultChunkBudgetBytes);
-  const Size room = workspace_after_fixed(cap, sat_mul(3, active_vo));
-  const Size spin_rows = sat_add(sat_mul(spins, nn), sat_add(active_vo, spins));
-  const Size exchange = sat_add(sat_mul(2, max_vo), max_oo);
-  const Size bytes_per_q = sat_mul(sat_add(spin_rows, sat_add(exchange, 2)), sizeof(double));
-  const int chunk = static_cast<int>(std::min(room / bytes_per_q,
-      Size(q_chunk > 0 ? std::min(q, q_chunk) : q)));
-  if (chunk == 0) return kErrOom;
+  const CphfMatvecPlan plan = plan_cphf_matvec(q, q_chunk, d, budget_bytes);
+  if (plan.chunk == 0) return kErrOom;
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -3908,7 +4519,7 @@ int gqc_f12_cv_cphf_matvec_cuda(
   DoubleBuf d_gap_b, d_trial_b, d_out_b;
   if (d_bad.alloc(2) != cudaSuccess || d_bad.zero_async(2, s) != cudaSuccess) return 4;
 
-  if (do_a) {
+  if (d.do_a) {
     if (d_gap_a.alloc(vo_a) != cudaSuccess || d_trial_a.alloc(vo_a) != cudaSuccess ||
         d_out_a.alloc(vo_a) != cudaSuccess) {
       return 4;
@@ -3921,7 +4532,7 @@ int gqc_f12_cv_cphf_matvec_cuda(
     k_mul_elemwise<<<grid_for_cap(vo_a), 256, 0, s>>>(vo_a, d_gap_a.ptr, d_trial_a.ptr, d_out_a.ptr);
     if (!launch_ok()) return 6;
   }
-  if (do_b) {
+  if (d.do_b) {
     if (d_gap_b.alloc(vo_b) != cudaSuccess || d_trial_b.alloc(vo_b) != cudaSuccess ||
         d_out_b.alloc(vo_b) != cudaSuccess) {
       return 4;
@@ -3935,120 +4546,21 @@ int gqc_f12_cv_cphf_matvec_cuda(
     if (!launch_ok()) return 6;
   }
 
-  DoubleBuf d_df_a_ch, d_df_b_ch, d_vo_a, d_vo_b, d_ch_a, d_ch_b, d_jcoeff;
-  DoubleBuf d_kv, d_ki, d_tmp_vo, d_ones;
-  if ((do_a && (d_df_a_ch.alloc(Size(chunk) * nn) != cudaSuccess ||
-                d_vo_a.alloc(Size(chunk) * vo_a) != cudaSuccess ||
-                d_ch_a.alloc(static_cast<Size>(chunk)) != cudaSuccess)) ||
-      (do_b && (d_df_b_ch.alloc(Size(chunk) * nn) != cudaSuccess ||
-                d_vo_b.alloc(Size(chunk) * vo_b) != cudaSuccess ||
-                d_ch_b.alloc(static_cast<Size>(chunk)) != cudaSuccess)) ||
-      d_jcoeff.alloc(static_cast<Size>(chunk)) != cudaSuccess ||
-      d_kv.alloc(Size(chunk) * max_vo) != cudaSuccess ||
-      d_ki.alloc(Size(chunk) * max_oo) != cudaSuccess ||
-      d_tmp_vo.alloc(Size(chunk) * max_vo) != cudaSuccess ||
-      d_ones.alloc(static_cast<Size>(chunk)) != cudaSuccess) {
-    return 4;
-  }
-  std::vector<double> ones(chunk, 1.0);
-  if (!h2d_async(d_ones.ptr, ones.data(), static_cast<Size>(chunk), s)) return 5;
-
-  for (Size q0 = 0; q0 < Size(q); q0 += Size(chunk)) {
-    const int actual = static_cast<int>(std::min(Size(chunk), Size(q) - q0));
-    if (do_a) {
-      if (!h2d_async(d_df_a_ch.ptr, df_a + Size(q0) * nn, Size(actual) * nn, s) ||
-          !check_finite_gpu(d_df_a_ch.ptr, Size(actual) * nn, d_bad.ptr, s)) {
-        return 5;
-      }
-      k_extract_subblock<<<grid_for_cap(Size(actual) * vo_a), 256, 0, s>>>(
-          actual, va, oa, oa, 0, n, d_df_a_ch.ptr, d_vo_a.ptr);
-      if (!launch_ok()) return 6;
-      if (rm_gemm(h, false, false, actual, 1, static_cast<int>(vo_a), 1.0,
-                  d_vo_a.ptr, static_cast<int>(vo_a), d_trial_a.ptr, 1,
-                  0.0, d_ch_a.ptr, 1) != CUBLAS_STATUS_SUCCESS) {
-        return 7;
-      }
-    }
-    if (do_b) {
-      if (!h2d_async(d_df_b_ch.ptr, df_b + Size(q0) * nn, Size(actual) * nn, s) ||
-          !check_finite_gpu(d_df_b_ch.ptr, Size(actual) * nn, d_bad.ptr, s)) {
-        return 5;
-      }
-      k_extract_subblock<<<grid_for_cap(Size(actual) * vo_b), 256, 0, s>>>(
-          actual, vb, ob, ob, 0, n, d_df_b_ch.ptr, d_vo_b.ptr);
-      if (!launch_ok()) return 6;
-      if (rm_gemm(h, false, false, actual, 1, static_cast<int>(vo_b), 1.0,
-                  d_vo_b.ptr, static_cast<int>(vo_b), d_trial_b.ptr, 1,
-                  0.0, d_ch_b.ptr, 1) != CUBLAS_STATUS_SUCCESS) {
-        return 7;
-      }
-    }
-
-    k_cphf_jcoeff<<<grid_for_cap(static_cast<Size>(actual)), 256, 0, s>>>(
-        actual, restricted, do_a ? d_ch_a.ptr : nullptr, do_b ? d_ch_b.ptr : nullptr, d_jcoeff.ptr);
-    if (!launch_ok()) return 6;
-
-    auto apply_spin_chunk = [&](int occ, int vir, const double* d_df_ch, const double* d_vo,
-                                const double* d_trial, double* d_out) -> bool {
-      const Size vo = Size(vir) * occ;
-      const Size oo = Size(occ) * occ;
-      // + sum_a j_coeff[a] * vo[a]
-      if (rm_gemm(h, true, false, 1, static_cast<int>(vo), actual, 1.0,
-                  d_jcoeff.ptr, 1, d_vo, static_cast<int>(vo),
-                  1.0, d_out, static_cast<int>(vo)) != CUBLAS_STATUS_SUCCESS) {
-        return false;
-      }
-      // kv[a] = vv[a] @ trial; out -= sum_a kv[a] @ oo[a]^T
-      if (rm_gemm_batched(h, false, false, vir, occ, vir, 1.0,
-                          d_df_ch + Size(occ) * n + occ, n, static_cast<long long>(nn),
-                          d_trial, occ, 0,
-                          0.0, d_kv.ptr, occ, static_cast<long long>(vo),
-                          actual) != CUBLAS_STATUS_SUCCESS ||
-          rm_gemm_batched(h, false, true, vir, occ, occ, 1.0,
-                          d_kv.ptr, occ, static_cast<long long>(vo),
-                          d_df_ch, n, static_cast<long long>(nn),
-                          0.0, d_tmp_vo.ptr, occ, static_cast<long long>(vo),
-                          actual) != CUBLAS_STATUS_SUCCESS ||
-          rm_gemm(h, false, false, 1, static_cast<int>(vo), actual, -1.0,
-                  d_ones.ptr, actual, d_tmp_vo.ptr, static_cast<int>(vo),
-                  1.0, d_out, static_cast<int>(vo)) != CUBLAS_STATUS_SUCCESS) {
-        return false;
-      }
-      // ki[a] = vo[a]^T @ trial; out -= sum_a vo[a] @ ki[a]^T
-      if (rm_gemm_batched(h, true, false, occ, occ, vir, 1.0,
-                          d_vo, occ, static_cast<long long>(vo),
-                          d_trial, occ, 0,
-                          0.0, d_ki.ptr, occ, static_cast<long long>(oo),
-                          actual) != CUBLAS_STATUS_SUCCESS ||
-          rm_gemm_batched(h, false, true, vir, occ, occ, 1.0,
-                          d_vo, occ, static_cast<long long>(vo),
-                          d_ki.ptr, occ, static_cast<long long>(oo),
-                          0.0, d_tmp_vo.ptr, occ, static_cast<long long>(vo),
-                          actual) != CUBLAS_STATUS_SUCCESS ||
-          rm_gemm(h, false, false, 1, static_cast<int>(vo), actual, -1.0,
-                  d_ones.ptr, actual, d_tmp_vo.ptr, static_cast<int>(vo),
-                  1.0, d_out, static_cast<int>(vo)) != CUBLAS_STATUS_SUCCESS) {
-        return false;
-      }
-      return true;
-    };
-
-    if (do_a && !apply_spin_chunk(oa, va, d_df_a_ch.ptr, d_vo_a.ptr, d_trial_a.ptr, d_out_a.ptr)) {
-      return 7;
-    }
-    if (do_b && !apply_spin_chunk(ob, vb, d_df_b_ch.ptr, d_vo_b.ptr, d_trial_b.ptr, d_out_b.ptr)) {
-      return 7;
-    }
+  CphfChunkOperator op{d, q, n, oa, ob, restricted, plan.chunk};
+  if (const int rc = op.allocate(true, s)) return rc;
+  if (const int rc = op.accumulate(h, s, true, df_a, df_b, d_bad.ptr, d_trial_a.ptr,
+                                   d_trial_b.ptr, d_out_a.ptr, d_out_b.ptr)) {
+    return rc;
   }
 
-  if ((do_a && !check_finite_gpu(d_out_a.ptr, vo_a, d_bad.ptr + 1, s)) ||
-      (do_b && !check_finite_gpu(d_out_b.ptr, vo_b, d_bad.ptr + 1, s))) {
+  if ((d.do_a && !check_finite_gpu(d_out_a.ptr, vo_a, d_bad.ptr + 1, s)) ||
+      (d.do_b && !check_finite_gpu(d_out_b.ptr, vo_b, d_bad.ptr + 1, s))) {
     return 6;
   }
 
   int h_bad[2] = {0, 0};
-  if ((do_a && !d2h_async(out_a, d_out_a.ptr, vo_a, s)) ||
-      (do_b && !d2h_async(out_b, d_out_b.ptr, vo_b, s)) ||
+  if ((d.do_a && !d2h_async(out_a, d_out_a.ptr, vo_a, s)) ||
+      (d.do_b && !d2h_async(out_b, d_out_b.ptr, vo_b, s)) ||
       !d2h_async(h_bad, d_bad.ptr, 2, s) || cudaStreamSynchronize(s) != cudaSuccess) {
     return 8;
   }
@@ -4061,6 +4573,143 @@ int gqc_f12_cv_cphf_matvec_cuda(
     return kErrOom;
   } catch (...) {
     return kErrInternal;
+  }
+}
+
+int gqc_f12_cv_cphf_solve_cuda(
+    int q, int n, int oa, int ob, int restricted, int q_chunk, int maxiter,
+    std::uint64_t budget_bytes, double rtol, double gap_floor,
+    const double* df_a, const double* df_b,
+    const double* gap_a, const double* gap_b,
+    const double* rhs, double* solution, double* diagnostics) {
+  CphfSolveRecord record(diagnostics);
+  try {
+  using generativeqc::response::kMinresRhsSlot;
+  using generativeqc::response::kMinresSolutionSlot;
+  using generativeqc::response::kMinresVectorSlots;
+  CphfDims d;
+  if (!valid_cphf_solve(q, n, oa, ob, restricted, q_chunk, maxiter, rtol, gap_floor, df_a, df_b,
+                        gap_a, gap_b, rhs, solution, d)) {
+    return record.finish(1);
+  }
+  const Size r = d.active_vo;
+  const CphfSolvePlan plan = plan_cphf_solve(q, q_chunk, d, budget_bytes);
+  record.v[kDiagDimension] = static_cast<double>(r);
+  record.v[kDiagMaxiter] = maxiter;
+  record.v[kDiagCublasWorkspaceBytes] = static_cast<double>(kCublasWorkspaceBytes);
+  record.v[kDiagResidentBytes] = static_cast<double>(plan.resident_bytes);
+  if (plan.streamed_chunk == 0) return record.finish(kErrOom);
+
+  CudaStream cs;
+  CublasHandle ch;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return record.finish(init_rc);
+  cudaStream_t s = cs.stream;
+  cublasHandle_t h = ch.handle;
+
+  IntBuf d_bad;
+  DoubleBuf d_slots, d_gap, d_inv;
+  if (d_bad.alloc(1) != cudaSuccess || d_bad.zero_async(1, s) != cudaSuccess ||
+      d_slots.alloc(kMinresVectorSlots * r) != cudaSuccess || d_gap.alloc(r) != cudaSuccess ||
+      d_inv.alloc(r) != cudaSuccess) {
+    return record.finish(kErrOom);
+  }
+  const std::vector<double> inv = cphf_inverse_gap(d, gap_a, gap_b, gap_floor);
+  double* d_rhs = d_slots.ptr + kMinresRhsSlot * r;
+  const Size offset_b = d.do_a ? d.vo_a : 0;
+  if ((d.do_a && !h2d_async(d_gap.ptr, gap_a, d.vo_a, s)) ||
+      (d.do_b && !h2d_async(d_gap.ptr + offset_b, gap_b, d.vo_b, s)) ||
+      !h2d_async(d_inv.ptr, inv.data(), r, s) || !h2d_async(d_rhs, rhs, r, s) ||
+      !check_finite_gpu(d_gap.ptr, r, d_bad.ptr, s) || !check_finite_gpu(d_rhs, r, d_bad.ptr, s)) {
+    return record.finish(5);
+  }
+  Size h2d = sat_mul(3 * r, sizeof(double));
+
+  // Resident factors when the budget admits them; a failed resident allocation
+  // releases its buffers and continues with the bounded streamed operator.
+  CphfChunkOperator op{d, q, n, oa, ob, restricted, 0};
+  DoubleBuf d_df_a, d_df_b;
+  bool resident = false;
+  int residency = kResidencyBudget;
+  if (plan.resident_chunk > 0) {
+    op.chunk = plan.resident_chunk;
+    const Size df_count = Size(q) * d.nn;
+    int rc = kErrOom;
+    if ((!d.do_a || d_df_a.alloc(df_count) == cudaSuccess) &&
+        (!d.do_b || d_df_b.alloc(df_count) == cudaSuccess)) {
+      rc = op.allocate(false, s);
+    }
+    if (rc == 0) {
+      if ((d.do_a && (!h2d_async(d_df_a.ptr, df_a, df_count, s) ||
+                      !check_finite_gpu(d_df_a.ptr, df_count, d_bad.ptr, s))) ||
+          (d.do_b && (!h2d_async(d_df_b.ptr, df_b, df_count, s) ||
+                      !check_finite_gpu(d_df_b.ptr, df_count, d_bad.ptr, s)))) {
+        return record.finish(5);
+      }
+      h2d = sat_add(h2d, sat_mul(sat_mul(d.spins, df_count), sizeof(double)));
+      resident = true;
+      residency = kResidencyResident;
+    } else if (rc == kErrOom) {
+      // A failed cudaMalloc is the runtime's last error until it is read.
+      (void)cudaGetLastError();
+      op.release();
+      d_df_a.reset();
+      d_df_b.reset();
+      residency = kResidencyAllocation;
+    } else {
+      return record.finish(rc);
+    }
+  }
+  if (!resident) {
+    op.chunk = plan.streamed_chunk;
+    if (const int rc = op.allocate(true, s)) return record.finish(rc);
+  }
+  record.v[kDiagResident] = resident ? 1.0 : 0.0;
+  record.v[kDiagResidencyReason] = residency;
+  record.v[kDiagChunk] = op.chunk;
+  record.v[kDiagChunks] = static_cast<double>(op.chunks());
+  record.v[kDiagDeviceBytes] =
+      static_cast<double>(resident ? plan.resident_bytes : plan.streamed_bytes);
+
+  int h_bad = 0;
+  if (!d2h_async(&h_bad, d_bad.ptr, 1, s) || cudaStreamSynchronize(s) != cudaSuccess) {
+    return record.finish(8);
+  }
+  if (h_bad) return record.finish(1);
+
+  CudaCphfMinresBackend backend(h, s, op, d_slots.ptr, d_gap.ptr, d_inv.ptr, !resident,
+                                resident ? d_df_a.ptr : df_a, resident ? d_df_b.ptr : df_b,
+                                d_bad.ptr);
+  const auto finish_with = [&](int status) {
+    record.v[kDiagApplies] = static_cast<double>(backend.applies());
+    record.v[kDiagH2dBytes] = static_cast<double>(sat_add(h2d, backend.h2d_bytes()));
+    return record.finish(status);
+  };
+  try {
+    const auto result = generativeqc::response::solve_minres_resident(
+        backend, generativeqc::response::MinresOptions{rtol, maxiter});
+    record.minres(result);
+    if (const int status = minres_status(result)) return finish_with(status);
+    record.v[kDiagTrueResidual] = generativeqc::response::minres_true_residual(backend, 2);
+    const double* d_x = d_slots.ptr + kMinresSolutionSlot * r;
+    if (!check_finite_gpu(d_x, r, d_bad.ptr, s) || !d2h_async(&h_bad, d_bad.ptr, 1, s) ||
+        cudaStreamSynchronize(s) != cudaSuccess) {
+      return finish_with(8);
+    }
+    if (h_bad || !std::isfinite(record.v[kDiagTrueResidual])) return finish_with(2);
+    if (!d2h_async(solution, d_x, r, s) || cudaStreamSynchronize(s) != cudaSuccess) {
+      return finish_with(8);
+    }
+    record.v[kDiagD2hBytes] = static_cast<double>(sat_mul(r, sizeof(double)));
+    return finish_with(0);
+  } catch (const CphfDeviceFailure& failure) {
+    return finish_with(failure.status);
+  }
+  } catch (const std::bad_alloc&) {
+    return record.finish(kErrOom);
+  } catch (const std::length_error&) {
+    return record.finish(kErrOom);
+  } catch (...) {
+    return record.finish(kErrInternal);
   }
 }
 
@@ -4119,7 +4768,7 @@ int gqc_f12_cv_nuclear_source_weights_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 

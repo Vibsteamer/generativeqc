@@ -29,6 +29,7 @@
     gqc_f12_cphf_action_cuda;
     gqc_f12_cphf_whiten_3c_cuda;
     gqc_f12_cv_cphf_matvec_cuda;
+    gqc_f12_cv_cphf_solve_cuda;
     gqc_f12_cv_df_jk_fock_cuda;
     gqc_f12_cv_jk_fock_pullback_cuda;
     gqc_f12_cv_jk_mo_fock_fwd_cuda;

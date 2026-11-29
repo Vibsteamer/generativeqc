@@ -132,6 +132,8 @@ macro(generativeqc_add_native_tests)
                              "${CMAKE_CURRENT_SOURCE_DIR}/include")
   generativeqc_native_test(generativeqc_df_ccsd_precision_policy_tests
                      tests/native/test_df_ccsd_precision_policy.cpp NO_GENERATIVEQC)
+  generativeqc_native_test(generativeqc_perf2_resident_minres_tests
+                     tests/native/test_perf2_resident_minres.cpp NO_GENERATIVEQC)
   if(GENERATIVEQC_ENABLE_CUDA)
     if(GENERATIVEQC_CUDA_PROVIDER STREQUAL "nvidia")
       # Both FTZ modes must preserve the incumbent FP64 admission decisions.

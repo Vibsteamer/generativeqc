@@ -11,17 +11,24 @@
 
 namespace generativeqc::integrals::detail {
 
-// Deterministic static partition of [0, total) across nthreads workers.
-// Thread tid owns contiguous ascending indices [begin, end).
-inline std::pair<std::size_t, std::size_t> static_radial_partition(
+// Deterministic fixed-stride interleaved partition of [0, total) across nthreads workers.
+// Thread tid owns ascending indices tid, tid + nthreads, ... < total, balancing
+// radial layers whose ECP potentials decay with radius while preserving
+// independent per-thread accumulators and ascending-tid reduction.
+struct StridedRadialPartition {
+  std::size_t start = 0;
+  std::size_t end = 0;
+  std::size_t step = 1;
+
+  [[nodiscard]] bool empty() const noexcept { return start >= end || step == 0; }
+};
+
+inline StridedRadialPartition strided_radial_partition(
     std::size_t total, unsigned nthreads, unsigned tid) noexcept {
-  if (nthreads == 0 || tid >= nthreads) return {total, total};
-  const std::size_t base = total / nthreads;
-  const std::size_t rem = total % nthreads;
-  const std::size_t begin = static_cast<std::size_t>(tid) * base +
-                            std::min<std::size_t>(tid, rem);
-  const std::size_t end = begin + base + (tid < rem ? 1U : 0U);
-  return {begin, end};
+  if (nthreads == 0 || tid >= nthreads || static_cast<std::size_t>(tid) >= total) {
+    return {total, total, 1U};
+  }
+  return {static_cast<std::size_t>(tid), total, static_cast<std::size_t>(nthreads)};
 }
 
 // Execute `fn(tid, cancelled)` across `nthreads` workers, capturing the first

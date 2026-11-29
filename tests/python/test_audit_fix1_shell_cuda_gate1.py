@@ -203,6 +203,12 @@ def _make_synthetic_f12_problem(
 # Supplying a CUDA artifact opts the real-device lane in, including its direct
 # comparisons with the separately compiled serial FP64 oracle.
 _AUDIT_BACKENDS = ["host"] + (["cuda"] if os.getenv("GENERATIVEQC_F12_CUDA_AUDIT_SINK") else [])
+# CUDA pair kernels also charge their cuBLAS workspace pool to the device budget.
+_CUDA_CUBLAS_WORKSPACE_BYTES = 4 << 20
+
+
+def _exact_fit(peak: int, backend: str) -> int:
+    return peak + (_CUDA_CUBLAS_WORKSPACE_BYTES if backend == "cuda" else 0)
 
 
 @pytest.mark.parametrize("backend", _AUDIT_BACKENDS)
@@ -501,7 +507,7 @@ def test_m6_uhf_pair_energy_projection_peak_exact_fit(host_sink: Path, backend: 
     space, data, sources, fock = _make_synthetic_f12_problem(
         oa=1, ob=1, obs=4, ext=64, aux=2, rhf=False, seed=1717, non_identity_sab=True,
     )
-    peak = (7 + 15 * 64**2 + 3 * 2 * 64 + 2**2 + 10 * 64) * 8 + 4
+    peak = _exact_fit((7 + 15 * 64**2 + 3 * 2 * 64 + 2**2 + 10 * 64) * 8 + 4, backend)
     kwargs = dict(space=space, frozen_occupied=(0, 0), rhf_spatial=False,
                   include_ordinary=False, data=data, sources=sources, fock=fock)
     for invalid in (-1, 1 << 64):
@@ -525,7 +531,7 @@ def test_m6_rhf_pair_energy_repacking_peak(host_sink: Path, backend: str):
     )
     # Fifteen pair energies, six scalars, two orbital matrices, eight occupied
     # matrices and all five three-center panels coexist with the integer status.
-    peak = (15 + 6 + 2 * 8**2 + 8 * 3**2 + 5 * 13 * 3 * 8) * 8 + 4
+    peak = _exact_fit((15 + 6 + 2 * 8**2 + 8 * 3**2 + 5 * 13 * 3 * 8) * 8 + 4, backend)
     kwargs = dict(space=space, frozen_occupied=(0, 0), rhf_spatial=True,
                   include_ordinary=False, data=data, sources=sources, fock=fock)
     with pytest.raises(RuntimeError, match="status -3"):

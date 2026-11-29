@@ -385,17 +385,40 @@ struct DeviceBuf {
   }
 };
 
+// cuBLAS operation workspace owned by every CUDA entry's CublasGuard.
+constexpr Size kCublasWorkspaceBytes = Size(4) << 20;
+
+inline Size cublas_planning_budget(Size budget_bytes) {
+  const Size budget = effective_budget_bytes(budget_bytes);
+  return budget > kCublasWorkspaceBytes ? budget - kCublasWorkspaceBytes : Size(0);
+}
+
 struct CublasGuard {
   cublasHandle_t handle = nullptr;
+  void* workspace = nullptr;
+  CublasGuard() = default;
+  CublasGuard(const CublasGuard&) = delete;
+  CublasGuard& operator=(const CublasGuard&) = delete;
   ~CublasGuard() {
     if (handle) cublasDestroy(handle);
+    if (workspace) cudaFree(workspace);
   }
   cublasStatus_t init() {
     const auto status = cublasCreate(&handle);
     if (status != CUBLAS_STATUS_SUCCESS) return status;
-    return cublasSetWorkspace(handle, nullptr, 0);
+    if (cudaMalloc(&workspace, kCublasWorkspaceBytes) != cudaSuccess) {
+      workspace = nullptr;
+      return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    return cublasSetWorkspace(handle, workspace, kCublasWorkspaceBytes);
   }
 };
+
+inline int init_cublas(CublasGuard& cublas) {
+  const cublasStatus_t status = cublas.init();
+  if (status == CUBLAS_STATUS_ALLOC_FAILED) return kErrOom;
+  return status == CUBLAS_STATUS_SUCCESS ? kOk : kErrCublas;
+}
 
 inline cublasStatus_t rm_gemm(cublasHandle_t h, bool trans_a, bool trans_b, int M, int N, int K,
                               double alpha, const double* A, int lda, const double* B, int ldb,
@@ -1250,7 +1273,9 @@ int gqc_f12_cphf_whiten_3c_cuda(int aux_out, int aux_in, std::int64_t ncols,
       return kErrInvalidArg;
     }
 
-    const WhitenTiles tiles = compute_whiten_tiles(s_aout, s_ain, s_ncols, budget_bytes);
+    const Size plan_budget = cublas_planning_budget(budget_bytes);
+    if (plan_budget == 0) return kErrBudget;
+    const WhitenTiles tiles = compute_whiten_tiles(s_aout, s_ain, s_ncols, plan_budget);
     if (tiles.a_tile == 0 || tiles.b_tile == 0 || tiles.c_tile == 0) return kErrBudget;
     if (!check_finite(whitener, w_elems) || !check_finite(raw, r_elems)) return kErrNonFinite;
     const Size a_tile = tiles.a_tile;
@@ -1258,7 +1283,7 @@ int gqc_f12_cphf_whiten_3c_cuda(int aux_out, int aux_in, std::int64_t ncols,
     const Size c_tile = tiles.c_tile;
 
     CublasGuard cublas;
-    if (cublas.init() != CUBLAS_STATUS_SUCCESS) return kErrCublas;
+    if (const int init_rc = init_cublas(cublas)) return init_rc;
 
     DeviceBuf d_w, d_raw, d_out;
     if (d_w.alloc(a_tile * b_tile) != cudaSuccess || d_raw.alloc(b_tile * c_tile) != cudaSuccess ||
@@ -1341,10 +1366,12 @@ int gqc_f12_orbital_rot_metric_cuda(int nao, int nmo, std::uint64_t budget_bytes
 
     const Size sa = static_cast<Size>(nao);
     const Size sm = static_cast<Size>(nmo);
-    const Size budget_doubles = effective_budget_bytes(budget_bytes) / sizeof(double);
+    const Size plan_budget = cublas_planning_budget(budget_bytes);
+    if (plan_budget == 0) return kErrBudget;
+    const Size budget_doubles = plan_budget / sizeof(double);
 
     CublasGuard cublas;
-    if (cublas.init() != CUBLAS_STATUS_SUCCESS) return kErrCublas;
+    if (const int init_rc = init_cublas(cublas)) return init_rc;
 
     const Size full_need = overlap_bar_out ? (2 * sa * sm + 2 * sm * sm + sa * sa)
                                            : (2 * sa * sm + sm * sm);
@@ -1576,11 +1603,13 @@ int gqc_f12_cphf_action_cuda(int is_rhf, int oa, int ob, int obs, int aux,
     const Size max_oo = std::max(n_oo_a, n_oo_b);
     const Size max_vv = std::max(n_vv_a, n_vv_b);
 
-    const int q_tile = compute_cphf_action_q_tile(eff_oa, eff_ob, obs, aux, budget_bytes);
+    const Size plan_budget = cublas_planning_budget(budget_bytes);
+    if (plan_budget == 0) return kErrBudget;
+    const int q_tile = compute_cphf_action_q_tile(eff_oa, eff_ob, obs, aux, plan_budget);
     if (q_tile < 1) return kErrBudget;
 
     CublasGuard cublas;
-    if (cublas.init() != CUBLAS_STATUS_SUCCESS) return kErrCublas;
+    if (const int init_rc = init_cublas(cublas)) return init_rc;
 
     DeviceBuf d_trial_a, d_gap_a, d_out_a, d_trial_b, d_gap_b, d_out_b;
     if (eff_oa > 0) {
@@ -1736,12 +1765,14 @@ int gqc_f12_df_canonical_driver_cuda(int oa, int ob, int obs, int aux, std::uint
     const Size n_vo_a = (oa > 0) ? Size(obs - oa) * static_cast<Size>(oa) : 0;
     const Size n_vo_b = (ob > 0) ? Size(obs - ob) * static_cast<Size>(ob) : 0;
 
+    const Size plan_budget = cublas_planning_budget(budget_bytes);
+    if (plan_budget == 0) return kErrBudget;
     const int q_tile =
-        compute_df_driver_q_tile(oa, ob, has_charge_a, has_charge_b, obs, aux, budget_bytes);
+        compute_df_driver_q_tile(oa, ob, has_charge_a, has_charge_b, obs, aux, plan_budget);
     if (q_tile < 1) return kErrBudget;
 
     CublasGuard cublas;
-    if (cublas.init() != CUBLAS_STATUS_SUCCESS) return kErrCublas;
+    if (const int init_rc = init_cublas(cublas)) return init_rc;
 
     DeviceBuf d_seed_a, d_field_a, d_out_a, d_seed_b, d_field_b, d_out_b;
     if (has_charge_a) {
@@ -1955,17 +1986,19 @@ int gqc_f12_df_nuclear_weights_cuda(
     const Size ne2 = ne * ne;
     if (!fits_int(n2) || !fits_int(ne2)) return kErrInvalidArg;
 
+    const Size plan_budget = cublas_planning_budget(budget_bytes);
+    if (plan_budget == 0) return kErrBudget;
     const int q_tile =
-        compute_df_nuclear_weights_q_tile(oa, ob, obs, aux, n_eff, same_spin_all, budget_bytes);
+        compute_df_nuclear_weights_q_tile(oa, ob, obs, aux, n_eff, same_spin_all, plan_budget);
     if (q_tile < 1) return kErrBudget;
 
     const Size snao = static_cast<Size>(nao);
     const Size s_aux = static_cast<Size>(aux);
     const Size sq = static_cast<Size>(q_tile);
-    const Size budget_doubles = effective_budget_bytes(budget_bytes) / sizeof(double);
+    const Size budget_doubles = plan_budget / sizeof(double);
 
     CublasGuard cublas;
-    if (cublas.init() != CUBLAS_STATUS_SUCCESS) return kErrCublas;
+    if (const int init_rc = init_cublas(cublas)) return init_rc;
 
     std::vector<double> bar_m(s_aux * s_aux, 0.0);
 

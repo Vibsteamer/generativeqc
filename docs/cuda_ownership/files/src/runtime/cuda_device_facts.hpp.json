@@ -1,6 +1,6 @@
 {
   "path": "src/runtime/cuda_device_facts.hpp",
-  "reason": "Fresh device resource facts for context and compiler-profile admission, with provider fallback and no device ordinal cache; no scientific arithmetic.",
+  "reason": "Fresh device resource facts for context and compiler-profile admission, with provider fallback and no device ordinal cache; serialized context stack-limit floors and bounded release of launch-time stack growth above them; no scientific arithmetic.",
   "regions": [],
   "role": "runtime",
   "subsystem": "runtime"

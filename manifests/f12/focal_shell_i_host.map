@@ -29,6 +29,7 @@
     gqc_f12_cphf_action_host_reference;
     gqc_f12_cphf_whiten_3c_host_reference;
     gqc_f12_cv_cphf_matvec_host_reference;
+    gqc_f12_cv_cphf_solve_host_reference;
     gqc_f12_cv_df_jk_fock_host_reference;
     gqc_f12_cv_jk_fock_pullback_host_reference;
     gqc_f12_cv_jk_mo_fock_fwd_host_reference;

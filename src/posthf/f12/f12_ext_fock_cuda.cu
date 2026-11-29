@@ -28,8 +28,14 @@ constexpr int kErrNonFinite = -4;
 constexpr int kErrOom = -5;
 constexpr int kErrInternal = -6;
 
-constexpr Size kVramTileBudgetBytes = Size(256) * 1024 * 1024;
-constexpr Size kVramCoreTotalBudgetBytes = Size(384) * 1024 * 1024;
+#ifndef GQC_SINK_HOST_REFERENCE
+// cuBLAS operation workspace owned by every CUDA entry's CublasHandle.
+constexpr Size kCublasWorkspaceBytes = Size(4) << 20;
+#else
+constexpr Size kCublasWorkspaceBytes = 0;
+#endif
+constexpr Size kVramTileBudgetBytes = (Size(256) * 1024 * 1024) - kCublasWorkspaceBytes;
+constexpr Size kVramCoreTotalBudgetBytes = (Size(384) * 1024 * 1024) - kCublasWorkspaceBytes;
 constexpr Size kVramTileBudgetDoubles = kVramTileBudgetBytes / sizeof(double);
 constexpr Size kVramCoreTotalBudgetDoubles = kVramCoreTotalBudgetBytes / sizeof(double);
 
@@ -277,16 +283,30 @@ struct DeviceBuffer {
 
 struct CublasHandle {
   cublasHandle_t handle = nullptr;
+  void* workspace = nullptr;
+  CublasHandle() = default;
+  CublasHandle(const CublasHandle&) = delete;
+  CublasHandle& operator=(const CublasHandle&) = delete;
   ~CublasHandle() {
     if (handle) cublasDestroy(handle);
+    if (workspace) cudaFree(workspace);
   }
   cublasStatus_t init() {
     const auto status = cublasCreate(&handle);
     if (status != CUBLAS_STATUS_SUCCESS) return status;
-    // These FP64 primitives accept exact-fit budgets; no uncharged BLAS operation workspace.
-    return cublasSetWorkspace(handle, nullptr, 0);
+    if (cudaMalloc(&workspace, kCublasWorkspaceBytes) != cudaSuccess) {
+      workspace = nullptr;
+      return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    return cublasSetWorkspace(handle, workspace, kCublasWorkspaceBytes);
   }
 };
+
+inline int init_cublas(CublasHandle& ch) {
+  const cublasStatus_t status = ch.init();
+  if (status == CUBLAS_STATUS_ALLOC_FAILED) return kErrOom;
+  return status == CUBLAS_STATUS_SUCCESS ? kOk : 1;
+}
 
 inline unsigned int grid_for(Size n, unsigned int block = 256) {
   return static_cast<unsigned int>((n + block - 1) / block);
@@ -591,6 +611,9 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_half_fwd)(int qt, int n, int o, const doub
     }
     Size total_out = 0;
     if (!checked_mul(Size(qt), on, total_out)) return kErrInvalidArg;
+    Size total_raw = 0;
+    if (!checked_mul(Size(qt), nn, total_raw)) return kErrInvalidArg;
+    if (!check_finite(raw_tile, total_raw) || !check_finite(occ, on)) return kErrNonFinite;
 
 #ifdef GQC_SINK_HOST_REFERENCE
     for (int a = 0; a < qt; ++a) {
@@ -603,7 +626,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_half_fwd)(int qt, int n, int o, const doub
     const int max_sub =
         static_cast<int>(std::min<Size>(Size(qt), (kVramTileBudgetDoubles - on) / per_q_doubles));
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     DeviceBuffer d_occ, d_raw, d_R;
     if (!d_occ.alloc(on) || !d_raw.alloc(Size(max_sub) * nn) || !d_R.alloc(Size(max_sub) * on)) {
@@ -659,6 +682,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_fwd)(int q, int n, int oa, int ob, int sam
     const Size qn = Size(q) * Size(n);
 
     if (oa == 0 && ob == 0) {
+      if (qq <= kVramCoreTotalBudgetDoubles && !check_finite(whitener, qq)) return kErrNonFinite;
       std::fill_n(rho, q, 0.0);
       std::fill_n(K_a, nn, 0.0);
       std::fill_n(K_b, nn, 0.0);
@@ -672,6 +696,14 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_fwd)(int q, int n, int oa, int ob, int sam
         fixed_doubles > kVramCoreTotalBudgetDoubles ||
         per_o_doubles > kVramCoreTotalBudgetDoubles - fixed_doubles) {
       return kErrOom;
+    }
+
+    if (!check_finite(whitener, qq) ||
+        (oa > 0 && (!check_finite(occ_a, Size(n) * Size(oa)) ||
+                    !check_finite(R_a, qn * Size(oa)))) ||
+        (ob > 0 && !same_occ_frame &&
+         (!check_finite(occ_b, Size(n) * Size(ob)) || !check_finite(R_b, qn * Size(ob))))) {
+      return kErrNonFinite;
     }
 
     std::fill_n(rho, q, 0.0);
@@ -695,7 +727,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_fwd)(int q, int n, int oa, int ob, int sam
     }
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     const Size chunk_budget_doubles = kVramCoreTotalBudgetDoubles - fixed_doubles;
 
@@ -771,6 +803,12 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_j_fwd)(int qt, int n, const double* raw_ti
         per_q_doubles > kVramTileBudgetDoubles - nn) {
       return kErrOom;
     }
+    Size total_raw = 0;
+    if (!checked_mul(Size(qt), nn, total_raw)) return kErrInvalidArg;
+    if (!check_finite(raw_tile, total_raw) || !check_finite(rho_tile, Size(qt)) ||
+        !check_finite(J_acc, nn)) {
+      return kErrNonFinite;
+    }
 
 #ifdef GQC_SINK_HOST_REFERENCE
     for (int a = 0; a < qt; ++a) {
@@ -782,7 +820,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_j_fwd)(int qt, int n, const double* raw_ti
     return kOk;
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
     const int nn_int = static_cast<int>(nn);
     const int max_sub =
         static_cast<int>(std::min<Size>(Size(qt), (kVramTileBudgetDoubles - nn) / per_q_doubles));
@@ -847,6 +885,10 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_congruence_rev)(int n, int ext, const doub
         !checked_add(t12, t3, total_doubles) || total_doubles > kVramCoreTotalBudgetDoubles) {
       return kErrOom;
     }
+    if (!check_finite(C, ne) || !check_finite(F_primal, nn) || !check_finite(bar_M, ee) ||
+        !check_finite(bar_C_acc, ne)) {
+      return kErrNonFinite;
+    }
 
 #ifdef GQC_SINK_HOST_REFERENCE
     std::vector<double> F_sym(nn);
@@ -863,7 +905,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_congruence_rev)(int n, int ext, const doub
     return kOk;
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     DeviceBuffer d_C, d_F_in, d_F_sym, d_M_in, d_S, d_T, d_bar_F, d_bar_C;
     if (!d_C.alloc(ne) || !d_F_in.alloc(nn) || !d_F_sym.alloc(nn) || !d_M_in.alloc(ee) ||
@@ -939,6 +981,13 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_j_rev)(int qt, int n, const double* raw_ti
         nn > kVramTileBudgetDoubles || per_q_doubles > kVramTileBudgetDoubles - nn) {
       return kErrOom;
     }
+    Size total_raw = 0;
+    if (!checked_mul(Size(qt), nn, total_raw)) return kErrInvalidArg;
+    if (!check_finite(raw_tile, total_raw) || !check_finite(bar_g, nn) ||
+        (write_bar &&
+         (!check_finite(rho_tile, Size(qt)) || !check_finite(bar_raw_tile, total_raw)))) {
+      return kErrNonFinite;
+    }
 
 #ifdef GQC_SINK_HOST_REFERENCE
     for (int a = 0; a < qt; ++a) {
@@ -959,7 +1008,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_j_rev)(int qt, int n, const double* raw_ti
     return kOk;
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
     const int nn_int = static_cast<int>(nn);
     const int max_sub =
         static_cast<int>(std::min<Size>(Size(qt), (kVramTileBudgetDoubles - nn) / per_q_doubles));
@@ -1045,6 +1094,10 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_rev)(int q, int n, int oa, int ob, const d
 
     const Size qq = Size(q) * Size(q);
     if (oa == 0 && ob == 0) {
+      if (qq <= kVramCoreTotalBudgetDoubles &&
+          (!check_finite(whitener, qq) || !check_finite(bar_rho, Size(q)))) {
+        return kErrNonFinite;
+      }
       std::fill_n(metric_bar, qq, 0.0);
       return kOk;
     }
@@ -1060,6 +1113,18 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_rev)(int q, int n, int oa, int ob, const d
         fixed_doubles > kVramCoreTotalBudgetDoubles ||
         per_o_doubles > kVramCoreTotalBudgetDoubles - fixed_doubles) {
       return kErrOom;
+    }
+
+    if (!check_finite(whitener, qq) || !check_finite(bar_rho, Size(q)) ||
+        (oa > 0 && (!check_finite(occ_a, Size(n) * Size(oa)) ||
+                    !check_finite(R_a, qn * Size(oa)) || !check_finite(D_a, qn * Size(oa)) ||
+                    !check_finite(k_seed_a, nn) ||
+                    !check_finite(bar_occ_a_acc, Size(n) * Size(oa)))) ||
+        (ob > 0 && (!check_finite(occ_b, Size(n) * Size(ob)) ||
+                    !check_finite(R_b, qn * Size(ob)) || !check_finite(D_b, qn * Size(ob)) ||
+                    !check_finite(k_seed_b, nn) ||
+                    !check_finite(bar_occ_b_acc, Size(n) * Size(ob))))) {
+      return kErrNonFinite;
     }
 
 #ifdef GQC_SINK_HOST_REFERENCE
@@ -1081,7 +1146,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_rev)(int q, int n, int oa, int ob, const d
     }
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     const Size chunk_budget_doubles = kVramCoreTotalBudgetDoubles - fixed_doubles;
 
@@ -1179,6 +1244,20 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_half_rev)(int qt, int n, int oa, int ob,
         static_cast<int>(std::min<Size>(Size(qt), std::min<Size>(max_sub_mem, max_sub_int)));
     if (max_sub < 1) return kErrInvalidArg;
 
+    Size total_raw = 0;
+    if (!checked_mul(Size(qt), nn, total_raw)) return kErrInvalidArg;
+    if (!check_finite(raw_tile, total_raw) ||
+        (has_outer && (!check_finite(rho_tile, Size(qt)) || !check_finite(bar_g, nn))) ||
+        (add_to_bar_raw && !check_finite(bar_raw_tile, total_raw)) ||
+        (oa > 0 && (!check_finite(occ_a, Size(n) * Size(oa)) ||
+                    !check_finite(bar_R_a, Size(qt) * Size(oa) * Size(n)) ||
+                    !check_finite(bar_occ_a_acc, Size(n) * Size(oa)))) ||
+        (ob > 0 && (!check_finite(occ_b, Size(n) * Size(ob)) ||
+                    !check_finite(bar_R_b, Size(qt) * Size(ob) * Size(n)) ||
+                    !check_finite(bar_occ_b_acc, Size(n) * Size(ob))))) {
+      return kErrNonFinite;
+    }
+
 #ifdef GQC_SINK_HOST_REFERENCE
     // Step 1: Compute bar_occ_s FIRST (reads raw_tile only) so overwriting bar_raw_tile == raw_tile
     // in Step 2 is 100% alias-safe with zero extra copy.
@@ -1229,7 +1308,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_half_rev)(int qt, int n, int oa, int ob,
     }
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     const int nn_int = static_cast<int>(nn);
 
