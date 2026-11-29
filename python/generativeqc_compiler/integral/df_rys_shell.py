@@ -61,7 +61,11 @@ RYS_SHELL_CLASSES = tuple(
 )
 
 
-from .df_shell_derivatives import select_shell_classes
+from .df_shell_derivatives import (
+    SCALAR_DOMAINS,
+    select_shell_classes,
+    shell_scalar_domain,
+)
 
 
 def shell_rys_roots(angular: typing.Any) -> typing.Any:
@@ -202,7 +206,7 @@ namespace generativeqc::scf::generated_df_shell {{
 {storage} constexpr std::uint64_t rys_available_mask={mask}ULL;
 {storage} constexpr std::uint64_t rys_qualified_mask=0;
 template<unsigned A,unsigned B,unsigned C>
-{storage} constexpr bool rys_available=C<4 && (rys_available_mask & (1ULL<<((16*A+4*B+C)%64)))!=0;
+{storage} constexpr bool rys_available=A<4 && B<4 && C<4 && (rys_available_mask & (1ULL<<((16*A+4*B+C)%64)))!=0;
 }} // namespace generativeqc::scf::generated_df_shell
 """
 
@@ -234,6 +238,10 @@ def emit_df_rys_shell_cuda(
             else "generated_df_shell_derivatives.cuh"
         )
     selected = select_shell_classes(classes)
+    domains = {shell_scalar_domain(angular) for angular in selected}
+    if len(domains) != 1:
+        raise ValueError("Rys shell units require one scalar geometry domain")
+    (domain,) = domains
     quadrature = "if(work) *work={{}}; (void)total; generated_df_rys::roots<Roots>({argument},g.f,g.f+Roots);"
     geometry = emit_df_geometry_cuda(
         "prepare_geometry_rys",
@@ -353,13 +361,11 @@ def emit_df_rys_shell_cuda(
         )
         for index, include in enumerate(includes):
             source = source.replace(f"__RYS_INCLUDE_{index}__", include)
-    if any(c == 4 for _, _, c in selected):
-        # G units select the larger scalar Geometry even though they have no
+    if domain != "f":
+        # G/h units select the larger scalar Geometry even though they have no
         # admitted Rys specialization. Keep parsed helper signatures consistent
         # with the polynomial consumer's geometry and Boys storage.
-        source = source.replace(
-            "generated_df_derivatives", "generated_df_auxiliary_g_derivatives"
-        )
+        source = source.replace("generated_df_derivatives", SCALAR_DOMAINS[domain])
     return source
 
 

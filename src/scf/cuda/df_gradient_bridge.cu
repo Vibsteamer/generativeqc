@@ -104,6 +104,36 @@ __global__ void build_df_auxiliary_value_norms(DfShellBasisView view, std::size_
 void check(cudaError_t status) {
   if (status != cudaSuccess) throw CudaFailure{status};
 }
+
+unsigned maximum_angular_momentum(const core::System& system) {
+  std::uint32_t result = 0;
+  for (const auto& shell : system.shells) result = std::max(result, shell.angular_momentum);
+  return result;
+}
+
+/** Per-block opt-in shared storage of the selected device. A positive
+ * GENERATIVEQC_DF_SHELL_SHARED_LIMIT byte count lowers it for qualification of
+ * the generic fallback; it can never raise the device limit. */
+std::size_t shell_shared_limit(int device) {
+  int granted = 0;
+  check(cudaDeviceGetAttribute(&granted, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  auto limit = granted > 0 ? static_cast<std::size_t>(granted) : std::size_t{};
+  if (const char* control = std::getenv("GENERATIVEQC_DF_SHELL_SHARED_LIMIT")) {
+    std::size_t cap = 0;
+    bool valid = *control != '\0';
+    for (const char* digit = control; valid && *digit; ++digit) {
+      const auto value = static_cast<std::size_t>(*digit - '0');
+      valid = *digit >= '0' && *digit <= '9' &&
+              cap <= (std::numeric_limits<std::size_t>::max() - value) / 10;
+      if (valid) cap = cap * 10 + value;
+    }
+    if (!valid || !cap)
+      throw std::invalid_argument(
+          "GENERATIVEQC_DF_SHELL_SHARED_LIMIT requires a positive byte count");
+    limit = std::min(limit, cap);
+  }
+  return limit;
+}
 /** Restore thread-local selection only after the arena has drained its stream. */
 struct DeviceGuard {
   int previous{};
@@ -388,7 +418,7 @@ struct ShellMetadata {
     offsets.push_back(host.ao_shells.size());
     ids.reserve(system.shells.size());
     if (signatures) signature_ids.reserve(system.shells.size());
-    for (unsigned l = 0; l < 5; ++l) {
+    for (unsigned l = 0; l < std::size(view.begin); ++l) {
       view.begin[l] = ids.size();
       for (std::size_t shell = 0; shell < system.shells.size(); ++shell)
         if (system.shells[shell].angular_momentum == l) ids.push_back(shell);
@@ -420,7 +450,7 @@ struct ShellMetadata {
   }
   DfShellBasisView panel(std::size_t begin, std::size_t count) const {
     auto result = view;
-    for (unsigned l = 0; l < 5; ++l) {
+    for (unsigned l = 0; l < std::size(view.begin); ++l) {
       const auto first = ids.begin() + view.begin[l], end = first + view.count[l];
       const auto low =
           std::partition_point(first, end, [&](auto shell) { return offsets[shell + 1] <= begin; });
@@ -473,7 +503,8 @@ void trace_df_weight_histogram(const ShellMetadata& orbital, const ShellMetadata
                                std::size_t panel_begin, std::size_t panel_count, std::size_t nbf,
                                std::span<const double> weights, DfDerivativePairs pairs,
                                bool full_domain) {
-  constexpr unsigned classes = 80;
+  constexpr unsigned orbital_classes = 5, auxiliary_classes = 6;
+  constexpr unsigned classes = orbital_classes * orbital_classes * auxiliary_classes;
   std::array<std::array<unsigned long long, kDfWeightMagnitudeBins>, classes> histograms{};
   std::array<unsigned long long, classes> samples{}, loads{};
   const auto packed_stride = nbf * (nbf + 1) / 2;
@@ -481,12 +512,12 @@ void trace_df_weight_histogram(const ShellMetadata& orbital, const ShellMetadata
   if (weights.size() != panel_count * stride)
     throw std::invalid_argument("DF screening histogram weight shape mismatch");
 
-  for (unsigned a = 0; a < 4; ++a)
-    for (unsigned b = 0; b < 4; ++b) {
+  for (unsigned a = 0; a < orbital_classes; ++a)
+    for (unsigned b = 0; b < orbital_classes; ++b) {
       if (pairs != DfDerivativePairs::full && a < b) continue;
-      for (unsigned c = 0; c < 5; ++c) {
+      for (unsigned c = 0; c < auxiliary_classes; ++c) {
         if (!full_domain && (a > 1 || b > 1 || c > 1 || a + b + c == 0)) continue;
-        const auto class_index = 20 * a + 5 * b + c;
+        const auto class_index = (orbital_classes * a + b) * auxiliary_classes + c;
         const auto a_begin = orbital.view.begin[a], a_end = a_begin + orbital.view.count[a];
         const auto b_begin = orbital.view.begin[b], b_end = b_begin + orbital.view.count[b];
         const auto c_begin = auxiliary.view.begin[c], c_end = c_begin + auxiliary.view.count[c];
@@ -534,10 +565,10 @@ void trace_df_weight_histogram(const ShellMetadata& orbital, const ShellMetadata
   runtime::cuda_trace::trace_maximum("screening_weight_histogram_version", 1);
   runtime::cuda_trace::trace_maximum("screening_weight_histogram_bin_count",
                                      kDfWeightMagnitudeBins);
-  for (unsigned a = 0; a < 4; ++a)
-    for (unsigned b = 0; b < 4; ++b)
-      for (unsigned c = 0; c < 5; ++c) {
-        const auto class_index = 20 * a + 5 * b + c;
+  for (unsigned a = 0; a < orbital_classes; ++a)
+    for (unsigned b = 0; b < orbital_classes; ++b)
+      for (unsigned c = 0; c < auxiliary_classes; ++c) {
+        const auto class_index = (orbital_classes * a + b) * auxiliary_classes + c;
         if (!samples[class_index]) continue;
         char name[128];
         std::snprintf(name, sizeof(name), "shell_%u%u%u_weight_effective_samples", a, b, c);
@@ -1331,14 +1362,25 @@ generativeqc_status execute_cuda_df_hf_gradient(
             : (promoted_default || promoted_source_coulomb || promoted_range ? "shell" : "generic");
     if (execution != "generic" && execution != "shell-sp" && execution != "shell")
       throw std::invalid_argument("unknown DF weighted execution (use generic, shell-sp or shell)");
-    // Shell reuse includes auxiliary g using the compiler's raised polynomial
-    // domain. Metric response retains its independent complete contraction.
-    // LR reuses the same generated radial geometry as the generic derivative.
-    // A work/capacity-admitted LR source uses the qualified shell path without
+    // Shell reuse includes auxiliary g, orbital g and auxiliary h through the
+    // compiler's raised polynomial domains. Metric response retains its
+    // independent complete contraction. LR reuses the same generated radial
+    // geometry as the generic derivative (g/h LR is rejected above). A
+    // work/capacity-admitted LR source uses the qualified shell path without
     // enabling its full-range screening, compact schedule or mixed precision.
-    // H has no promoted shell schedule. Keep its complete response on the
-    // independently qualified, bounded six-term polynomial panel consumer.
-    const bool shell_execution = !auxiliary_h && !orbital_g &&
+    // Classes above the static shared bound need opt-in per-block storage; a
+    // device that cannot grant it keeps the complete six-term generic route.
+    std::size_t shell_dynamic_bytes = 0;
+    bool shell_storage_fits = true;
+    if (execution != "generic" && device_metric && schedule == 0) {
+      shell_dynamic_bytes = df_shell_derivative_dynamic_shared_bytes(
+          maximum_angular_momentum(orbital), maximum_angular_momentum(auxiliary));
+      if (shell_dynamic_bytes)
+        shell_storage_fits = shell_dynamic_bytes <= shell_shared_limit(device);
+    }
+    runtime::cuda_trace::trace_maximum("response_shell_dynamic_shared_bytes", shell_dynamic_bytes);
+    runtime::cuda_trace::trace_counter("response_shell_storage_refused", !shell_storage_fits);
+    const bool shell_execution = shell_storage_fits &&
                                  (range_omega == 0.0 || execution_control || promoted_range) &&
                                  execution != "generic" && device_metric && schedule == 0;
     mixed_shell = mixed_shell && shell_execution && !auxiliary_high && range_omega == 0.0;
@@ -1477,8 +1519,8 @@ generativeqc_status execute_cuda_df_hf_gradient(
       // Count distinct orbital shell pairs once, independently of auxiliary
       // classes and panel clipping (which can revisit a partial auxiliary shell).
       std::size_t logical_pairs = 0;
-      for (unsigned la = 0; la < 4; ++la)
-        for (unsigned lb = 0; lb < 4; ++lb) {
+      for (unsigned la = 0; la < 5; ++la)
+        for (unsigned lb = 0; lb < 5; ++lb) {
           if ((!full_shell_domain && (la > 1 || lb > 1)) ||
               (!full_shell_domain && la + lb == 0 && !shell_x->view.count[1]) ||
               (derivative_pairs != DfDerivativePairs::full && la < lb))

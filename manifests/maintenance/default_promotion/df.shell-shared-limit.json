@@ -1,0 +1,22 @@
+{
+  "id": "df.shell-shared-limit",
+  "classification": "diagnostic-test-only",
+  "controls": [
+    "hf-runtime:GENERATIVEQC_DF_SHELL_SHARED_LIMIT"
+  ],
+  "owner_issues": [
+    406,
+    1598
+  ],
+  "sources": [
+    "python/generativeqc/resources_hf.py",
+    "src/scf/cuda/df_gradient_bridge.cu"
+  ],
+  "rationale": "A positive byte count can only lower the device per-block opt-in shared-memory limit that admits dynamic-shared shell derivative classes. It exists to qualify the complete generic six-term fallback and its response_shell_storage_refused counter on devices that do grant the storage; it never raises the limit or selects a different approximation.",
+  "revisit_condition": "Retire it when fallback qualification no longer needs to emulate a device that cannot grant the largest generated class, or when the generated classes stop requiring opt-in dynamic shared storage.",
+  "evidence": [
+    "docs:docs/developer/df_shell_derivatives.md",
+    "issue:#406",
+    "issue:#1598"
+  ]
+}

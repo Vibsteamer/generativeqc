@@ -1,7 +1,8 @@
 # Generated shell-block DF response
 
 `GENERATIVEQC_DF_WEIGHTED_EXECUTION=shell` selects generated weighted three-center
-derivatives across all 64 s/p/d/f shell classes. `shell-sp` retains the original
+derivatives across all orbital s/p/d/f/g and auxiliary s through h shell
+classes (150 per-class units). `shell-sp` retains the original
 seven non-SSS s/p classes as a comparison subset. Automatic consumer admission
 uses the centralized [work profile](df_tuning.md#derivative-consumer-admission),
 separate from device-metric/source/state/resource correctness gates. Small work
@@ -28,6 +29,14 @@ shared storage without changing the primitive geometry/Boys DAG.
 The auxiliary derivative follows from translation of the two independent
 orbital centers. Exponents, normalization and external response weights remain
 fixed in this derivative.
+
+Each unit evaluates geometry, Boys values and axis moments in one generated
+scalar domain: through-f classes use the original F_10 domain, auxiliary g with
+through-f orbitals uses the raised auxiliary-g F_11 domain, and any orbital g or
+auxiliary h class uses the F_14 domain of the generic six-term evaluator. A unit
+never mixes domains. Orbital-g/auxiliary-h units are FP64 only: they emit no
+FP32 contraction candidate and no Rys lowering, so mixed precision and Rys
+policy cannot select them.
 
 The per-class CUDA units share compiler algebra and native execution templates.
 Their host dispatch signature alone does not establish a common device ABI:
@@ -114,13 +123,21 @@ a persistent worker or import Direct J/K screening mathematics.
 Large component blocks cycle across the same lanes. Distinct shell groups use
 disjoint shared arrays and subgroup masks, so ragged primitive counts and
 clipped panels never require an unrelated group to reach a barrier. The
-generator reserves 1 KiB for compiler/runtime shared state and keeps total
-storage below 48 KiB, including the FFF weights and moment cache. Resource
-qualification compares these bounds with every compiled kernel's actual use.
+generator reserves 1 KiB for compiler/runtime shared state and keeps static
+storage below 48 KiB, including the public weights and moment cache. Classes
+whose single group exceeds that bound (`345`, `435`, `444`, `445`) instead hold
+one group per block in opt-in dynamic shared storage of at most 99 KiB, the
+portable sm_86/89/120 per-block limit. The force bridge compares the largest
+request of the bases' angular domain with the device's per-block opt-in limit
+before admitting shell execution. A device that cannot grant it keeps the
+complete generic six-term route for that force call and records
+`response_shell_storage_refused`. `GENERATIVEQC_DF_SHELL_SHARED_LIMIT=<bytes>`
+can only lower that limit, for fallback qualification. Resource qualification
+compares these bounds with every compiled kernel's actual use.
 
 Metadata allocation grows with shell count and is charged before choosing the
-response tile from the remaining budget. Static shared storage is bounded by
-the generated angular class. The launcher borrows the response owner's stream
+response tile from the remaining budget. Static and dynamic shared storage is
+bounded by the generated angular class. The launcher borrows the response owner's stream
 and adds no synchronization or allocation of its own during normal execution.
 The explicit detailed-work diagnostic below adds readbacks and stream drains.
 Selecting the sharded
@@ -233,10 +250,14 @@ response. Launch counts alone do not establish reuse or endpoint performance.
 
 The weighted-execution selector is recorded in prepared replay metadata, so a
 route change cannot silently reuse a result from a different execution policy.
-CPU emission tests compare all 64 classes and coincident/asymmetric centers
-against Libcint. GPU checks include transitions back to generic execution,
+CPU emission tests compare all 64 through-f classes and coincident/asymmetric
+centers against Libcint. GPU checks include transitions back to generic execution,
 independent complete RHF/UHF Cartesian/spherical forces, existing auxiliary and
 metric/subspace response cases, bounded budgets, and memory sanitization.
+Orbital-g/auxiliary-h units are qualified against the generic six-term evaluator
+on the same device and build, with Richardson finite differences on the changed
+derivative paths and the storage-refusal fallback forced through
+`GENERATIVEQC_DF_SHELL_SHARED_LIMIT`.
 
 Two additional controls isolate the measured response bottlenecks. Response
 algebra is intentionally independent of resident/source-backed/streamed storage:

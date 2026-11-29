@@ -28,10 +28,10 @@ struct Storage {
     return p;
   }
   scf::DfShellBasisView basis(const core::System& system) {
-    const bool auxiliary_g = std::any_of(system.shells.begin(), system.shells.end(),
-                                         [](const auto& s) { return s.angular_momentum == 4; });
-    const auto expansion_terms = auxiliary_g ? molecule::kMaximumAuxiliaryAoExpansionTerms
-                                             : molecule::kMaximumAoExpansionTerms;
+    const bool high = std::any_of(system.shells.begin(), system.shells.end(),
+                                  [](const auto& s) { return s.angular_momentum >= 4; });
+    const auto expansion_terms =
+        high ? molecule::kMaximumAuxiliaryAoExpansionTerms : molecule::kMaximumAoExpansionTerms;
     std::vector<std::int32_t> atoms, ao_shells, ids;
     std::vector<std::int64_t> primitives{0}, aos{0};
     std::vector<std::uint8_t> counts, angular;
@@ -63,7 +63,7 @@ struct Storage {
     }
     scf::DfShellBasisView result;
     result.expansion_terms = expansion_terms;
-    for (unsigned l = 0; l < 5; ++l) {
+    for (unsigned l = 0; l < std::size(result.begin); ++l) {
       result.begin[l] = ids.size();
       for (std::size_t s = 0; s < system.shells.size(); ++s)
         if (system.shells[s].angular_momentum == l) ids.push_back(s);

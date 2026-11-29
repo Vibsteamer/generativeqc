@@ -1,10 +1,11 @@
 """Shell-shared lowering of the existing weighted DF derivative moment DAG.
 
-All s/p/d/f classes use the scalar generated geometry, Boys values and axis
-moments. The original seven non-SSS s/p classes remain a comparison subset.
-Bounded schedules change component ownership and shell packing, not the DAG.
-No derivative tensor is produced: the consumer accumulates six independent
-center coordinates and recovers the auxiliary center by translation.
+Orbital s-g and auxiliary s-h classes use the scalar generated geometry, Boys
+values and axis moments of their response domain. The original seven non-SSS
+s/p classes remain a comparison subset. Bounded schedules change component
+ownership and shell packing, not the DAG. No derivative tensor is produced:
+the consumer accumulates six independent center coordinates and recovers the
+auxiliary center by translation.
 """
 
 import typing
@@ -27,7 +28,27 @@ SHELL_CLASSES = tuple(product(range(4), repeat=3))
 # Auxiliary g uses the same moment DAG with its explicitly raised F_11 domain.
 # Keep the original through-f family stable for existing tuning inventories.
 AUXILIARY_G_SHELL_CLASSES = tuple((a, b, 4) for a, b in product(range(4), repeat=2))
-SUPPORTED_SHELL_CLASSES = SHELL_CLASSES + AUXILIARY_G_SHELL_CLASSES
+# Orbital g and auxiliary h use the generic six-term evaluator's raised
+# response domain (F_14). Appending them keeps every through-g unit stable.
+HIGH_ANGULAR_SHELL_CLASSES = tuple(
+    (a, b, c)
+    for a, b, c in product(range(5), range(5), range(6))
+    if a == 4 or b == 4 or c == 5
+)
+SUPPORTED_SHELL_CLASSES = (
+    SHELL_CLASSES + AUXILIARY_G_SHELL_CLASSES + HIGH_ANGULAR_SHELL_CLASSES
+)
+SCALAR_DOMAINS = {
+    "f": "generated_df_derivatives",
+    "g": "generated_df_auxiliary_g_derivatives",
+    "h": "generated_df_auxiliary_h_derivatives",
+}
+# Static storage stays below the portable 48 KiB launch bound. Larger classes
+# opt in to one dynamic group within the sm_86/89/120 per-block maximum; the
+# runtime still compares the exact request with the selected device.
+STATIC_SHARED_LIMIT = 48 * 1024
+DYNAMIC_SHARED_LIMIT = 99 * 1024
+SHARED_RESERVE = 1024
 DF_SIGNATURE_PACKET_SCHEDULE = HomogeneousTaskSchedule(
     packet_capacity=24,
     execution=HomogeneousExecution.ORDINARY,
@@ -41,6 +62,7 @@ class ShellSchedule:
 
     cooperative: CooperativeLaneSchedule
     shared_bytes: int
+    dynamic_shared: bool = False
 
     @property
     def component_lanes(self) -> int:
@@ -57,6 +79,8 @@ def shell_schedule(angular: typing.Any, variant: typing.Any) -> typing.Any:
     Reserve 1 KiB for compiler/runtime shared state. Compact groups use at
     least four lanes, so all three axis preparers remain independent. Larger
     component blocks cycle across the same lanes without increasing storage.
+    A class whose single group exceeds the static bound owns one warp in
+    opt-in dynamic storage under every selector.
     """
     if variant not in (0, 1, 2):
         raise ValueError("unknown generated shell schedule")
@@ -65,8 +89,23 @@ def shell_schedule(angular: typing.Any, variant: typing.Any) -> typing.Any:
         components *= (l + 1) * (l + 2) // 2
     _, axis_size = axis_cache_layout(angular)
     group_bytes = 8 * (components + 3 * axis_size + 25)
+    if group_bytes + SHARED_RESERVE > STATIC_SHARED_LIMIT:
+        if group_bytes + SHARED_RESERVE > DYNAMIC_SHARED_LIMIT:
+            raise ValueError("shell class exceeds the portable dynamic shared bound")
+        cooperative = CooperativeLaneSchedule(
+            subgroup_size=32,
+            lanes_per_group=32,
+            groups_per_workgroup=1,
+            shared_state=True,
+            group_reduction=True,
+        )
+        return ShellSchedule(cooperative, group_bytes + SHARED_RESERVE, True)
     lanes = 32 if variant != 2 else min(32, max(4, 1 << (components - 1).bit_length()))
-    limit = 1 if variant == 0 else min(128 // lanes, (48 * 1024 - 1024) // group_bytes)
+    limit = (
+        1
+        if variant == 0
+        else min(128 // lanes, (STATIC_SHARED_LIMIT - SHARED_RESERVE) // group_bytes)
+    )
     groups = 1 << (limit.bit_length() - 1)
     cooperative = CooperativeLaneSchedule(
         subgroup_size=32,
@@ -75,7 +114,20 @@ def shell_schedule(angular: typing.Any, variant: typing.Any) -> typing.Any:
         shared_state=True,
         group_reduction=True,
     )
-    return ShellSchedule(cooperative, groups * group_bytes + 1024)
+    return ShellSchedule(cooperative, groups * group_bytes + SHARED_RESERVE)
+
+
+def shell_scalar_domain(angular: typing.Any) -> str:
+    """Name the generated geometry/Boys/axis-moment domain owning one class."""
+    a, b, c = angular
+    if a == 4 or b == 4 or c == 5:
+        return "h"
+    return "g" if c == 4 else "f"
+
+
+def shell_narrow_contraction_available(angular: typing.Any) -> bool:
+    """Only through-g classes have an independently qualified FP32 candidate."""
+    return shell_scalar_domain(angular) != "h"
 
 
 def shell_execution_variant(angular: typing.Any, variant: int) -> int:
@@ -121,7 +173,7 @@ def shell_work_model(angular: typing.Any) -> typing.Any:
     """
     if tuple(angular) not in SUPPORTED_SHELL_CLASSES:
         raise ValueError(
-            "shell work model requires orbital s/p/d/f and auxiliary through g"
+            "shell work model requires orbital s/p/d/f/g and auxiliary through h"
         )
     offsets, size = axis_cache_layout(angular)
 
@@ -165,7 +217,7 @@ def select_shell_classes(classes: typing.Any = None) -> typing.Any:
         or len(set(requested)) != len(requested)
     ):
         raise ValueError(
-            "expected unique supported orbital s/p/d/f and auxiliary through-g classes"
+            "expected unique supported orbital s/p/d/f/g and auxiliary through-h classes"
         )
     return tuple(angular for angular in SUPPORTED_SHELL_CLASSES if angular in requested)
 
@@ -183,11 +235,16 @@ def emit_df_shell_derivatives_cuda(
     if scalar_type not in ("double", "float"):
         raise ValueError("scalar type must be double or float")
     selected = select_shell_classes(classes)
-    auxiliary_g = any(c == 4 for _, _, c in selected)
-    if auxiliary_g and any(c != 4 for _, _, c in selected):
+    domains = {shell_scalar_domain(angular) for angular in selected}
+    if len(domains) != 1:
         raise ValueError(
-            "auxiliary-g shell units require their own scalar geometry domain"
+            "auxiliary-g and orbital-g/auxiliary-h shell units require their own "
+            "scalar geometry domain"
         )
+    (domain,) = domains
+    if domain == "h" and scalar_type == "float":
+        raise ValueError("orbital-g/auxiliary-h shell units have no FP32 contraction")
+    narrow = "true" if domain != "h" else "false"
     lines = [
         r"""// Generated shell-shared weighted DF derivatives.
 #ifndef GENERATIVEQC_GENERATED_DF_SHELL_DERIVATIVES_CUH
@@ -195,6 +252,7 @@ def emit_df_shell_derivatives_cuda(
 #include "generated_df_derivatives.cuh"
 namespace generativeqc::scf::generated_df_shell {
 namespace scalar = generated_df_derivatives;""",
+        f"inline constexpr bool narrow_contraction_available={narrow};",
         f"inline constexpr unsigned signature_packet_capacity={DF_SIGNATURE_PACKET_SCHEDULE.packet_capacity};",
         f'inline constexpr const char* signature_packet_execution="{DF_SIGNATURE_PACKET_SCHEDULE.execution.value}";',
         r"""template<unsigned A,unsigned B,unsigned C> struct Shell;
@@ -352,6 +410,7 @@ struct Moments {
                 f"  static constexpr unsigned lanes={schedule.component_lanes};",
                 f"  static constexpr unsigned groups={schedule.triples_per_block};",
                 f"  static constexpr unsigned shared_bytes={schedule.shared_bytes};",
+                f"  static constexpr bool dynamic_shared={str(schedule.dynamic_shared).lower()};",
                 f'  static constexpr const char* cooperative_schedule_identity="{schedule.cooperative.identity}";',
                 "};",
             ]
@@ -390,10 +449,11 @@ struct Moments {
             )
         )
         source = emit_df_derivatives_cuda(scalar_type="float") + "\n" + source
-    if auxiliary_g:
+    if domain != "f":
         # Both Geometry's Boys storage and the axis-polynomial switch must use
-        # the raised auxiliary-g domain. Relabeling just the shell class would
-        # leave F_11 and c=4 coefficients outside the through-f scalar contract.
+        # the raised auxiliary-g or h domain. Relabeling just the shell class
+        # would leave raised Boys orders and coefficients outside the through-f
+        # scalar contract. The h domain is the generic six-term evaluator's.
         if scalar_type == "float":
             prefix = emit_df_derivatives_cuda(scalar_type="float") + "\n"
             source = source.removeprefix(prefix)
@@ -408,7 +468,7 @@ struct Moments {
         )
         source = source.replace(
             "namespace scalar = generated_df_derivatives;",
-            "namespace scalar = generated_df_auxiliary_g_derivatives;",
+            f"namespace scalar = {SCALAR_DOMAINS[domain]};",
         )
         source = source.replace(
             "generated_df_fp32_derivatives::axis_polynomial",

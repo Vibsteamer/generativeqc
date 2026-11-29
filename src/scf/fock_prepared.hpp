@@ -71,6 +71,8 @@ struct PreparedFockDeviceCapacity {
     unsigned retained_fitted_derivative_order = 0,
     FockOccupiedProjectionReservation projection_reservation = {});
 
+struct OneElectronOperator;
+
 /** Immutable geometry/semantic owner for the common Fock provider views.
  * CPU numerical sources use the existing reference integrals; CUDA uses
  * the existing direct evaluator and source-backed DF tile generator. The
@@ -85,12 +87,16 @@ struct PreparedFockDeviceCapacity {
  */
 class PreparedFockPlan {
  public:
+  /** A non-null one_electron_operator is added to the prepared core
+   * Hamiltonian before any consumer reads it; its derivative is the caller's.
+   * Such a plan never matches a system-only or cached-plan lookup. */
   PreparedFockPlan(const core::System& orbital, const core::System* auxiliary,
                    ResolvedFockBuild strategy, int device_id = -1,
                    std::size_t device_budget_bytes = 0,
                    unsigned retained_direct_derivative_order = 0,
                    unsigned retained_fitted_derivative_order = 0,
-                   FockOccupiedProjectionReservation projection_reservation = {});
+                   FockOccupiedProjectionReservation projection_reservation = {},
+                   const OneElectronOperator* one_electron_operator = nullptr);
   /** Own explicit differentiable integral values for an unscreened HF solve.
    * CUDA uses a retained dense integral provider; CPU uses the exact source view.
    * No integral or force provider is evaluated during construction. Such a plan

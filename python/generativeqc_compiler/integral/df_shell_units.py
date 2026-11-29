@@ -11,6 +11,7 @@ from .df_rys_shell import emit_df_rys_policy_cpp, emit_df_rys_shell_cuda
 from .df_shell_derivatives import (
     SUPPORTED_SHELL_CLASSES,
     emit_df_shell_derivatives_cuda,
+    shell_narrow_contraction_available,
 )
 
 
@@ -43,13 +44,19 @@ def emit_df_shell_units() -> typing.Any:
         polynomial = f"df_shell_polynomial_{name}.cuh"
         policy = f"df_shell_policy_{name}.hpp"
         math = f"df_shell_math_{name}.cuh"
+        # Strict-only classes instantiate no FP32 candidate, so they carry none.
+        scalar_types = (
+            ("double", "float")
+            if shell_narrow_contraction_available(angular)
+            else ("double",)
+        )
         yield (
             polynomial,
             "\n".join(
                 emit_df_shell_derivatives_cuda(
                     classes=(angular,), scalar_type=scalar_type
                 )
-                for scalar_type in ("double", "float")
+                for scalar_type in scalar_types
             ),
         )
         yield policy, emit_df_rys_policy_cpp(classes=(angular,))
@@ -62,7 +69,7 @@ def emit_df_shell_units() -> typing.Any:
                     policy_header=policy,
                     scalar_type=scalar_type,
                 )
-                for scalar_type in ("double", "float")
+                for scalar_type in scalar_types
             ),
         )
         yield (
@@ -74,7 +81,8 @@ namespace generativeqc::scf {{
 extern const DfShellDispatch df_shell_{name}{{
   launch_panel_class<{parameters}>,
   launch_group_class<{parameters}>,
-  launch_packets_class<{parameters}>
+  launch_packets_class<{parameters}>,
+  shell_class_dynamic_bytes<{parameters}>()
 }};
 }} // namespace generativeqc::scf
 ''',

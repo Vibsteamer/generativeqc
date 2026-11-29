@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes as ct
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from weakref import finalize
 
 import numpy as np
@@ -14,9 +14,127 @@ from . import _native
 from .elements import checked_integer
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .calculator import Calculator
     from ._f12_frozen_core import FrozenOccupiedFrame
     from .experimental.f12_focal import Backend, FocalRequest
+
+
+_OPERATOR_GRADIENT_V1 = ct.CFUNCTYPE(
+    ct.c_int,
+    ct.c_void_p,
+    ct.POINTER(ct.c_double),
+    ct.c_size_t,
+    ct.POINTER(ct.c_double),
+    ct.c_size_t,
+)
+
+
+class _OneElectronOperatorV1(ct.Structure):
+    """ctypes mirror of generativeqc_one_electron_operator_v1."""
+
+    _fields_ = [
+        ("struct_size", ct.c_size_t),
+        ("abi_version", ct.c_uint32),
+        ("flags", ct.c_uint32),
+        ("matrix", ct.POINTER(ct.c_double)),
+        ("matrix_count", ct.c_size_t),
+        ("identity", ct.c_uint8 * 32),
+        ("gradient", _OPERATOR_GRADIENT_V1),
+        ("gradient_user", ct.c_void_p),
+    ]
+
+
+@dataclass(frozen=True, eq=False)
+class FocalOneElectronOperator:
+    """Spin-independent one-electron operator V added to the focal core Hamiltonian.
+
+    matrix is the symmetric (nbf, nbf) public-AO matrix in Eh of the request's
+    orbital basis at its geometry; a read-only float64 copy is kept.
+    gradient(weights) receives the (nbf, nbf) total density in electrons and
+    returns +d/dR sum(weights * V) with shape (natom, 3) in Eh/Bohr, with basis
+    centres moving with their nuclei and external sources held fixed. It is
+    required for forces. identity is the caller's 32-byte identity of the
+    operator definition at this geometry and basis.
+    """
+
+    matrix: np.ndarray
+    identity: bytes
+    gradient: Callable[[np.ndarray], np.ndarray] | None = None
+
+    def __post_init__(self) -> None:
+        if np.iscomplexobj(self.matrix):
+            raise TypeError("one-electron operator matrix must be real")
+        matrix = np.array(self.matrix, dtype=np.float64, order="C")
+        if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1] or not matrix.size:
+            raise ValueError("one-electron operator matrix must be square")
+        if not np.isfinite(matrix).all():
+            raise ValueError("one-electron operator matrix must be finite")
+        scale = max(1.0, float(np.abs(matrix).max()))
+        if float(np.abs(matrix - matrix.T).max()) > 1e-12 * scale:
+            raise ValueError("one-electron operator matrix must be symmetric")
+        matrix.setflags(write=False)
+        object.__setattr__(self, "matrix", matrix)
+        if (
+            not isinstance(self.identity, (bytes, bytearray))
+            or len(self.identity) != 32
+        ):
+            raise ValueError("one-electron operator identity must be 32 bytes")
+        object.__setattr__(self, "identity", bytes(self.identity))
+        if self.gradient is not None and not callable(self.gradient):
+            raise TypeError("one-electron operator gradient must be callable")
+
+
+def _operator_descriptor(
+    op: FocalOneElectronOperator, natom: int, failures: list[BaseException]
+) -> tuple[_OneElectronOperatorV1, tuple[object, ...]]:
+    """Describe op for one native call; keep the returned owners alive through it.
+
+    The trampoline hands the callback a read-only copy of the weights, so no
+    native buffer outlives the call, and stores any exception in failures.
+    """
+    n = op.matrix.shape[0]
+    callback = _OPERATOR_GRADIENT_V1()
+    if op.gradient is not None:
+        contract = op.gradient
+
+        def gradient(
+            _user: int | None, weights: Any, matrix_count: int, out: Any, out_count: int
+        ) -> int:
+            try:
+                if matrix_count != n * n or out_count != 3 * natom:
+                    raise RuntimeError(
+                        "native operator gradient request has another shape"
+                    )
+                w = np.ctypeslib.as_array(weights, shape=(n, n)).copy()
+                w.setflags(write=False)
+                result = contract(w)
+                if np.iscomplexobj(result):
+                    raise TypeError("one-electron operator gradient must be real")
+                g = np.asarray(result, dtype=np.float64)
+                if g.shape != (natom, 3) or not np.isfinite(g).all():
+                    raise ValueError(
+                        "one-electron operator gradient must be finite with shape (natom, 3)"
+                    )
+                np.ctypeslib.as_array(out, shape=(out_count,))[:] = g.reshape(-1)
+                return 0
+            except BaseException as error:  # noqa: BLE001 - Never unwind through libffi.
+                failures.append(error)
+                return 1
+
+        callback = _OPERATOR_GRADIENT_V1(gradient)
+    descriptor = _OneElectronOperatorV1(
+        ct.sizeof(_OneElectronOperatorV1),
+        _native.ABI_VERSION,
+        0,
+        op.matrix.ctypes.data_as(ct.POINTER(ct.c_double)),
+        op.matrix.size,
+        (ct.c_uint8 * 32)(*op.identity),
+        callback,
+        None,
+    )
+    return descriptor, (op.matrix, callback)
 
 
 class _NativeFocalReference:
@@ -57,6 +175,9 @@ class FocalReference:
     Energies are in Eh and forces are negative derivatives in Eh/Bohr.
     executed_backend identifies J/K execution. execution_mode describes the
     SCF solve, including host diagonalization in the focal-source fallback.
+    one_electron_operator_identity is set when a FocalOneElectronOperator V
+    entered the solve; hcore and fock then include V, and energy and forces
+    include its expectation value and nuclear derivative.
     """
 
     energy: float
@@ -80,6 +201,7 @@ class FocalReference:
     )
     execution_mode: str | None = None
     frozen_frame: FrozenOccupiedFrame | None = None
+    one_electron_operator_identity: bytes | None = None
 
     def _pair_spin_indices(self, request: FocalRequest) -> tuple[int, int]:
         """Map physical alpha/beta lines to the canonical orbital variables."""
@@ -257,6 +379,7 @@ def df_reference(
     seed: FocalReferenceSeed | None = None,
     x2c1e_mode: str = "none",
     x2c1e_speed_of_light: float = 0.0,
+    one_electron_operator: FocalOneElectronOperator | None = None,
 ) -> FocalReference:
     """Solve canonical DF-RHF/DF-UHF using the declared OBS and JKFit.
 
@@ -276,6 +399,12 @@ def df_reference(
     CPU DF integral scratch is additional. Results use public AO order.
     ``x2c1e_speed_of_light`` is in atomic units; 0 selects CODATA
     137.03599967994 and negative or non-finite values are rejected.
+    A one_electron_operator V is added to the core Hamiltonian of the same
+    solve on either backend. Its copy counts against the reference capacity,
+    not the CUDA DF workspace. With forces=True its gradient is called once,
+    after the final state, with the total density. It cannot be combined with
+    x2c1e_mode, and native owner consumers that do not support it reject the
+    returned reference.
     """
     if seed is not None and not isinstance(seed, FocalReferenceSeed):
         raise TypeError("seed must be a FocalReferenceSeed")
@@ -289,6 +418,14 @@ def df_reference(
         )
     if type(forces) is not bool:
         raise TypeError("forces must be Boolean")
+    op = one_electron_operator
+    if op is not None:
+        if not isinstance(op, FocalOneElectronOperator):
+            raise TypeError("one_electron_operator must be a FocalOneElectronOperator")
+        if x2c1e_mode != "none":
+            raise ValueError("a one-electron operator excludes x2c1e_mode in v1")
+        if forces and op.gradient is None:
+            raise ValueError("forces with a one-electron operator require its gradient")
     budget = (
         checked_integer(
             budget_mib, "reference budget in MiB", low=1, high=(2**63 - 1) >> 20
@@ -344,6 +481,8 @@ def df_reference(
     count = 3 + spin + (2 + 3 * spin) * n**2 + spin * n + nf
     if 8 * count > budget:
         raise MemoryError("DF focal reference output exceeds its numeric budget")
+    if op is not None and op.matrix.shape != (n, n):
+        raise ValueError(f"one-electron operator matrix must have shape {(n, n)}")
     with ExitStack() as owners:
         owners.callback(calc.clear_cache)
         lib = calc._library
@@ -353,6 +492,11 @@ def df_reference(
             else "generativeqc_focal_df_reference_seeded_v1"
         )
         owned = getattr(lib, "generativeqc_focal_df_reference_owned_v1", None)
+        if op is not None:
+            name = "generativeqc_focal_df_reference_operator_v1"
+            owned = getattr(lib, name, None)
+            if owned is None:
+                raise RuntimeError(f"the native library lacks {name}")
         native = owned if owned is not None else getattr(lib, name, None)
         if native is None:
             raise RuntimeError(f"the native library lacks {name}")
@@ -362,6 +506,8 @@ def df_reference(
             signature.extend([ct.c_void_p, ct.c_size_t])
         elif seed is not None:
             signature.extend([array, ct.c_size_t])
+        if op is not None:
+            signature.append(ct.POINTER(_OneElectronOperatorV1))
         signature.extend([array, ct.c_size_t])
         if owned is not None:
             signature.append(ct.POINTER(ct.c_void_p))
@@ -405,27 +551,54 @@ def df_reference(
                 density.ctypes.data if owned is not None else density,
                 density.size,
             )
+        failures: list[BaseException] = []
+        operator_arguments: tuple[object, ...] = ()
+        if op is not None:
+            descriptor, keepalive = _operator_descriptor(op, natom, failures)
+            operator_arguments = (ct.byref(descriptor),)
         raw = np.empty(count)
-        _native.check(
-            lib,
-            native(
-                ctx,
-                system,
-                auxiliary,
-                spin,
-                forces,
-                budget,
-                *arguments,
-                raw,
-                count,
-                *((ct.byref(handle),) if owned is not None else ()),
-            ),
-            context=ctx,
+        status = native(
+            ctx,
+            system,
+            auxiliary,
+            spin,
+            forces,
+            budget,
+            *arguments,
+            *operator_arguments,
+            raw,
+            count,
+            *((ct.byref(handle),) if owned is not None else ()),
         )
-        if owned is not None:
-            if not handle.value:
-                raise RuntimeError("The focal DF solve returned no native reference")
+        if owned is not None and handle.value:
             native_owner = _NativeFocalReference(lib, handle)
+        if failures:
+            try:
+                _native.check(lib, status, context=ctx)
+            except RuntimeError as native_error:
+                raise failures[0] from native_error
+            raise RuntimeError(
+                "the native focal reference ignored a failed operator gradient"
+            ) from failures[0]
+        _native.check(lib, status, context=ctx)
+        if owned is not None and native_owner is None:
+            raise RuntimeError("The focal DF solve returned no native reference")
+        if op is not None:
+            del keepalive
+            query = lib.generativeqc_focal_reference_operator_identity_v1
+            query.argtypes = [
+                ct.c_void_p,
+                ct.POINTER(ct.c_int),
+                ct.POINTER(ct.c_uint8),
+                ct.c_size_t,
+            ]
+            query.restype = ct.c_int
+            present, recorded = ct.c_int(), (ct.c_uint8 * 32)()
+            _native.check(lib, query(handle, ct.byref(present), recorded, 32))
+            if present.value != 1 or bytes(recorded) != op.identity:
+                raise RuntimeError(
+                    "the native focal reference lost its one-electron operator identity"
+                )
     if not np.isfinite(raw).all() or raw[2] != (
         _native.BACKEND_CUDA if cuda else _native.BACKEND_CPU_REFERENCE
     ):
@@ -462,4 +635,5 @@ def df_reference(
         seed._checked_overlaps(cross, coeff, occupied) if seed is not None else None,
         native_owner,
         execution_mode="native",
+        one_electron_operator_identity=None if op is None else op.identity,
     )

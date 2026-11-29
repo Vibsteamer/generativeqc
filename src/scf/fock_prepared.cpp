@@ -25,6 +25,7 @@
 #include "scf/df_response_weights.hpp"
 #include "scf/explicit_integral_backend.hpp"
 #include "scf/initial_guess/overlap.hpp"
+#include "scf/one_electron_operator.hpp"
 
 namespace generativeqc::scf {
 namespace {
@@ -216,11 +217,20 @@ struct PreparedFockPlan::Impl {
   unsigned retained_fitted_derivative_order{};
   FockOccupiedProjectionReservation projection_reservation;
   bool external_integrals{};
+  bool one_electron_operator{};
   ExternalBuilder external_builder;
   std::unique_ptr<ExplicitIntegralBackend> explicit_backend;
 
   const integrals::IntegralData& one_electron() const {
     return fitted ? fitted->one_electron : exact;
+  }
+
+  void install_one_electron_operator(integrals::IntegralData& ints, const OneElectronOperator* op) {
+    if (!op) return;
+    if (op->nbf != ints.nbf)
+      throw std::invalid_argument("one-electron operator differs from the orbital AO dimensions");
+    add_operator_to_core_hamiltonian(ints.hcore, *op);
+    one_electron_operator = true;
   }
 
   Impl(const core::System& system, integrals::IntegralData values, FockSpin spin,
@@ -263,7 +273,8 @@ struct PreparedFockPlan::Impl {
   Impl(const core::System& system, const core::System* aux, ResolvedFockBuild strategy, int device,
        std::size_t budget, unsigned retained_direct_derivative_order,
        unsigned retained_fitted_derivative_order_input,
-       FockOccupiedProjectionReservation projection_reservation_input)
+       FockOccupiedProjectionReservation projection_reservation_input,
+       const OneElectronOperator* one_electron_operator_input)
       : orbital(system),
         device_id(strategy.backend == FockBackend::Cuda ? device : -1),
         requested_budget(strategy.backend == FockBackend::Cuda ? budget : 0),
@@ -338,6 +349,7 @@ struct PreparedFockPlan::Impl {
     }
     if (strategy.backend == FockBackend::Cpu) {
       auto ints = integrals::build_integrals(system, derivatives, full_exact);
+      install_one_electron_operator(ints, one_electron_operator_input);
       if (range_exact) {
         range_operator = strategy.spec.exchange.op;
         range_omega = strategy.spec.exchange.omega;
@@ -393,6 +405,7 @@ struct PreparedFockPlan::Impl {
               detail);
       auto ints = integrals::transform_integrals(cartesian, system);
       integrals::apply_x2c1e_to_integrals(system, ints, export_derivatives);
+      install_one_electron_operator(ints, one_electron_operator_input);
       if (has_df)
         fitted->one_electron = std::move(ints);
       else
@@ -699,10 +712,11 @@ PreparedFockPlan::PreparedFockPlan(const core::System& system, const core::Syste
                                    ResolvedFockBuild strategy, int device, std::size_t budget,
                                    unsigned retained_direct_derivative_order,
                                    unsigned retained_fitted_derivative_order,
-                                   FockOccupiedProjectionReservation projection_reservation)
-    : impl_(std::make_unique<Impl>(system, auxiliary, strategy, device, budget,
-                                   retained_direct_derivative_order,
-                                   retained_fitted_derivative_order, projection_reservation)) {}
+                                   FockOccupiedProjectionReservation projection_reservation,
+                                   const OneElectronOperator* one_electron_operator)
+    : impl_(std::make_unique<Impl>(
+          system, auxiliary, strategy, device, budget, retained_direct_derivative_order,
+          retained_fitted_derivative_order, projection_reservation, one_electron_operator)) {}
 PreparedFockPlan::~PreparedFockPlan() = default;
 PreparedFockPlan::PreparedFockPlan(const core::System& system, integrals::IntegralData values,
                                    FockSpin spin, FockBackend backend, int device,
@@ -817,7 +831,8 @@ CudaDirectJkPlan* PreparedFockPlan::cuda_direct_source() const noexcept {
   return impl_->cuda_exact.get();
 }
 bool PreparedFockPlan::matches_system(const core::System& system) const noexcept {
-  return !impl_->external_integrals && same_system(impl_->orbital, system);
+  return !impl_->external_integrals && !impl_->one_electron_operator &&
+         same_system(impl_->orbital, system);
 }
 DirectJkMatrices PreparedFockPlan::build(const std::vector<double>& density,
                                          const std::vector<double>& beta) const {
@@ -984,7 +999,8 @@ bool PreparedFockPlan::matches(
     int device, std::size_t budget, unsigned minimum_direct_derivative_order,
     unsigned minimum_fitted_derivative_order,
     FockOccupiedProjectionReservation projection_reservation) const noexcept {
-  if (impl_->external_integrals || projection_reservation != impl_->projection_reservation ||
+  if (impl_->external_integrals || impl_->one_electron_operator ||
+      projection_reservation != impl_->projection_reservation ||
       minimum_direct_derivative_order > 1 || minimum_fitted_derivative_order > 1 ||
       (minimum_direct_derivative_order &&
        (!impl_->cuda_exact ||

@@ -12,13 +12,13 @@ namespace generativeqc::scf {
  */
 struct DfShellBasisView {
   DfDerivativeBasisView basis;
-  // Both orbital and auxiliary metadata may use six-term packing when the
-  // complete auxiliary basis includes g. Orbital lists leave g empty; auxiliary
-  // lists include it with the original public AO offsets and clipped panels.
+  // Both orbital and auxiliary metadata use six-term packing when either
+  // basis includes g or h. Orbital lists hold s-g and leave h empty; auxiliary
+  // lists hold s-h with the original public AO offsets and clipped panels.
   std::size_t expansion_terms{3};
   const std::int32_t* shell_ids{};
   const std::int64_t* ao_offsets{};
-  std::size_t begin[5]{}, count[5]{};
+  std::size_t begin[6]{}, count[6]{};
   // Zero keeps heterogeneous per-shell bounds. A positive count is a caller
   // invariant for a homogeneous signature slice, passed uniformly at launch.
   std::size_t primitives{};
@@ -54,8 +54,8 @@ enum class DfDerivativePairs { full, symmetric, packed };
  * public weights, executed primitive products, Cartesian component work, and
  * public weight loads (including zeros), in that order.
  * They are diagnostic atomics and must be disabled in promotion timings.
- * full_domain selects orbital s/p/d/f and auxiliary through g; false retains the original seven
- * non-SSS s/p classes for comparison. Variants 0/1/2 select the compiler's warp,
+ * full_domain selects orbital s/p/d/f/g and auxiliary through h; false retains the original
+ * seven non-SSS s/p classes for comparison. Variants 0/1/2 select the compiler's warp,
  * packed-warp and compact-subgroup schedules, with identical mathematics.
  * mixed is a private consumer-authorized candidate, never schedule admission.
  * Optional precision_work has three uint64 entries: attempted mixed tasks,
@@ -97,5 +97,11 @@ cudaError_t launch_df_shell_derivative_packets(
     cudaStream_t stream, bool full_domain, unsigned variant, DfDerivativePairs pairs,
     DfShellDiagnostics* diagnostics = nullptr, bool mixed = false,
     unsigned long long* precision_work = nullptr);
+
+/** Largest opt-in dynamic shared request among generated classes with both
+ * orbital angular momenta <= orbital_l and auxiliary <= auxiliary_l. Zero
+ * means every such class uses static storage. A caller whose device cannot
+ * grant the request must keep that response on its generic route. */
+std::size_t df_shell_derivative_dynamic_shared_bytes(unsigned orbital_l, unsigned auxiliary_l);
 
 }  // namespace generativeqc::scf

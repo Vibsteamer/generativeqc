@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <string_view>
 
@@ -111,5 +112,15 @@ cudaError_t launch_df_shell_derivative_packets(
         status = entry.packets(orbital, auxiliary, select_launch<A, B, C>(architecture, context));
       });
   return status;
+}
+
+std::size_t df_shell_derivative_dynamic_shared_bytes(unsigned orbital_l, unsigned auxiliary_l) {
+  std::size_t bytes = 0;
+  generated_df_dispatch::for_each_class(
+      [&]<unsigned A, unsigned B, unsigned C>(const DfShellDispatch& entry) {
+        if (std::max(A, B) < orbital_l + 1 && C < auxiliary_l + 1)
+          bytes = std::max(bytes, entry.dynamic_shared_bytes);
+      });
+  return bytes;
 }
 }  // namespace generativeqc::scf

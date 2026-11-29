@@ -1,12 +1,16 @@
 // Python bridge to the native canonical DF-HF owner at one geometry.
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "api/error.hpp"
@@ -25,10 +29,12 @@
 #include "runtime/bounded_workspace.hpp"
 #include "runtime/df_progress_trace.hpp"
 #include "runtime/execution_context.hpp"
+#include "runtime/host_component_trace.hpp"
 #include "scf/fock_prepared.hpp"
 #include "scf/initial_guess/density.hpp"
 #include "scf/initial_guess/huckel.hpp"
 #include "scf/mean_field.hpp"
+#include "scf/one_electron_operator.hpp"
 #include "scf/solver/uhf_second_order.hpp"
 
 struct generativeqc_focal_reference {
@@ -38,9 +44,20 @@ struct generativeqc_focal_reference {
   int device;
   bool refine_ecp_quadrature;
   std::shared_ptr<const generativeqc::hf::PhysicalReference> rhf;
+  bool one_electron_operator_present;
+  std::array<std::uint8_t, 32> one_electron_operator_identity;
 };
 
 namespace {
+// Owner consumers solve their own response equations for h only; an extra
+// operator would leave its contribution out of their energies and forces.
+generativeqc_status reject_operator_owner(const generativeqc_focal_reference& owner,
+                                          std::string& detail) {
+  if (!owner.one_electron_operator_present) return GENERATIVEQC_STATUS_SUCCESS;
+  detail = "focal reference carries a one-electron operator this consumer does not support";
+  return GENERATIVEQC_STATUS_NOT_IMPLEMENTED;
+}
+
 void record_oom_detail_noalloc(std::string& detail, const char* msg) noexcept {
   // Write only within existing string capacity (including SSO) so OOM reporting
   // never heap-allocates or throws across an extern "C" boundary.
@@ -72,12 +89,12 @@ std::string fixed(double value) {
   return text;
 }
 
-generativeqc_status focal_df_reference(generativeqc_context* context,
-                                       const generativeqc_system* orbital,
-                                       const generativeqc_system* auxiliary, int spins, int forces,
-                                       std::size_t budget, const double* initial_density,
-                                       std::size_t initial_count, double* output, std::size_t count,
-                                       generativeqc_focal_reference** owner = nullptr) {
+generativeqc_status focal_df_reference(
+    generativeqc_context* context, const generativeqc_system* orbital,
+    const generativeqc_system* auxiliary, int spins, int forces, std::size_t budget,
+    const double* initial_density, std::size_t initial_count, double* output, std::size_t count,
+    generativeqc_focal_reference** owner = nullptr,
+    const generativeqc_one_electron_operator_v1* one_electron_operator = nullptr) {
   using namespace generativeqc;
   if (!context || !orbital || !auxiliary || !output || !budget || (spins != 1 && spins != 2) ||
       (forces != 0 && forces != 1))
@@ -115,6 +132,13 @@ generativeqc_status focal_df_reference(generativeqc_context* context,
     if ((initial_density && initial_count != runtime::size_mul(spins, nn)) ||
         (!initial_density && initial_count))
       throw std::invalid_argument("initial DF-HF density has the wrong spin or AO dimensions");
+    if (one_electron_operator) {
+      scf::validate_one_electron_operator(*one_electron_operator, n, forces);
+      // A system-level X2C-1e hcore already carries the scalar-relativistic
+      // term that callers supply as an operator; v1 admits one route only.
+      if (sys.x2c1e_mode)
+        throw std::invalid_argument("one-electron operator v1 excludes system X2C-1e");
+    }
     if (runtime::size_mul(runtime::size_add(count, initial_count), sizeof(double)) > budget) {
       record_oom_detail_noalloc(context->last_detail,
                                 "focal reference export exceeds the numeric budget");
@@ -141,6 +165,20 @@ generativeqc_status focal_df_reference(generativeqc_context* context,
       record_oom_detail_noalloc(context->last_detail,
                                 "closed-shell spin expansion exceeds focal capacity");
       return GENERATIVEQC_STATUS_OUT_OF_MEMORY;
+    }
+    // The operator copy (and the total-density weights of its derivative)
+    // count against the reference capacity only. The DF workspace budget
+    // passed to the prepared plan is unchanged, so a zero operator keeps the
+    // CUDA DF blocking and residency decisions of the operator-free solve.
+    std::optional<scf::OneElectronOperator> op;
+    if (one_electron_operator) {
+      const auto operator_bytes = runtime::size_mul(nn, (forces ? 2 : 1) * sizeof(double));
+      if (runtime::size_add(capacity, operator_bytes) > budget) {
+        record_oom_detail_noalloc(context->last_detail,
+                                  "one-electron operator exceeds the focal capacity budget");
+        return GENERATIVEQC_STATUS_OUT_OF_MEMORY;
+      }
+      op.emplace(scf::import_one_electron_operator(*one_electron_operator, n, forces));
     }
     options.max_iterations = 140;
     options.energy_tolerance = 1e-13;
@@ -436,9 +474,9 @@ generativeqc_status focal_df_reference(generativeqc_context* context,
       return settle(plan, std::move(st));
     };
     const auto strategy = scf::fock_strategy_for_execution(options);
-    const scf::PreparedFockPlan plan(physical, &aux, strategy,
-                                     cuda ? context->state.device_id : -1,
-                                     options.density_fitting_memory_budget_bytes);
+    const scf::PreparedFockPlan plan(physical, &aux, strategy, cuda ? context->state.device_id : -1,
+                                     options.density_fitting_memory_budget_bytes, 0, 0, {},
+                                     op ? &*op : nullptr);
     const auto state = run_ladder(plan);
     if (start && !state.initial_density_used)
       throw std::runtime_error("DF-HF did not use the requested initial density");
@@ -454,26 +492,28 @@ generativeqc_status focal_df_reference(generativeqc_context* context,
     if (n != view.basis_functions || std::size_t(spins) != view.spin_channels ||
         (forces && nforce != state.forces.size()) || !std::isfinite(view.energy))
       throw std::runtime_error("inconsistent canonical DF-HF result dimensions or energy");
-
-    // All native views are borrowed from this solve. Copy the checked dimensions
-    // into caller-owned storage while the same reference owns the spin frames.
-    *output++ = view.energy;
-    *output++ = state.iterations;
-    *output++ = backend;
-    for (int spin = 0; spin < spins; ++spin) *output++ = view.channels[spin].occupied;
-    auto copy = [&](std::span<const double> src) {
-      output = std::copy(src.begin(), src.end(), output);
-    };
-    copy(view.overlap);
-    copy(view.hcore);
-    for (int spin = 0; spin < spins; ++spin) {
-      const auto& channel = view.channels[spin];
-      copy(channel.coefficients);
-      copy(channel.density);
-      copy(channel.fock);
-      copy(channel.orbital_energies);
+    // HF is variational: the explicit operator term is its derivative
+    // contracted with the final total density, evaluated once before publication.
+    std::vector<double> operator_derivative;
+    if (op && forces) {
+      const auto& alpha = view.channels[0].density;
+      std::vector<double> weights(alpha.begin(), alpha.end());
+      if (spins == 2) {
+        const auto& beta = view.channels[1].density;
+        for (std::size_t i = 0; i < nn; ++i) weights[i] += beta[i];
+      }
+      runtime::host_trace::Region region("one_electron_operator_derivative", n);
+      operator_derivative = scf::contract_operator_derivative(*op, weights, nforce);
     }
-    if (forces) copy(state.forces);
+
+    // Every step that can throw completes before the caller's output is written,
+    // so a failure leaves both the output and *owner untouched.
+    std::vector<double> published_forces;
+    if (forces) {
+      published_forces.assign(state.forces.begin(), state.forces.end());
+      if (op) scf::subtract_operator_derivative(published_forces, operator_derivative);
+    }
+    std::unique_ptr<generativeqc_focal_reference> staged;
     if (owner) {
       auto ref = state.unrestricted_reference;
       if (spins == 1) {
@@ -500,11 +540,38 @@ generativeqc_status focal_df_reference(generativeqc_context* context,
         ref = std::move(expanded);
       }
       const bool spatial = spins == 1 && cuda;
-      *owner = new generativeqc_focal_reference{
-          std::move(ref), molecule::ScalarHamiltonianIdentity(aux),
-          static_cast<generativeqc_backend>(backend), context->state.device_id,
-          physical.refine_ecp_quadrature, spatial ? state.reference : nullptr};
+      // GCC 11 does not destroy already-initialized members when a later
+      // aggregate initializer throws inside a new-expression, so the owner's
+      // allocation must be the only throwing step and every member moves in.
+      molecule::ScalarHamiltonianIdentity jk(aux);
+      static_assert(std::is_nothrow_move_constructible_v<molecule::ScalarHamiltonianIdentity>);
+      staged.reset(new generativeqc_focal_reference{
+          std::move(ref), std::move(jk), static_cast<generativeqc_backend>(backend),
+          context->state.device_id, physical.refine_ecp_quadrature,
+          spatial ? state.reference : nullptr, op.has_value(),
+          op ? op->identity : std::array<std::uint8_t, 32>{}});
     }
+
+    // Publication copies checked dimensions only and cannot throw. All native
+    // views are borrowed from this solve, whose reference owns the spin frames.
+    *output++ = view.energy;
+    *output++ = state.iterations;
+    *output++ = backend;
+    for (int spin = 0; spin < spins; ++spin) *output++ = view.channels[spin].occupied;
+    auto copy = [&](std::span<const double> src) {
+      output = std::copy(src.begin(), src.end(), output);
+    };
+    copy(view.overlap);
+    copy(view.hcore);
+    for (int spin = 0; spin < spins; ++spin) {
+      const auto& channel = view.channels[spin];
+      copy(channel.coefficients);
+      copy(channel.density);
+      copy(channel.fock);
+      copy(channel.orbital_energies);
+    }
+    copy(published_forces);
+    if (owner) *owner = staged.release();
     return GENERATIVEQC_STATUS_SUCCESS;
   } catch (const std::length_error& error) {
     record_oom_detail_noalloc(context->last_detail, error.what());
@@ -545,6 +612,30 @@ extern "C" generativeqc_status generativeqc_focal_df_reference_owned_v1(
   *owner = nullptr;
   return focal_df_reference(context, orbital, auxiliary, spins, forces, budget, initial_density,
                             initial_count, output, count, owner);
+}
+
+extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_df_reference_operator_v1(
+    generativeqc_context* context, const generativeqc_system* orbital,
+    const generativeqc_system* jk_fit, int spins, int forces, std::size_t budget,
+    const double* initial_density, std::size_t initial_count,
+    const generativeqc_one_electron_operator_v1* one_electron_operator, double* output,
+    std::size_t count, generativeqc_focal_reference** owner) {
+  if (!owner) return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+  *owner = nullptr;
+  return focal_df_reference(context, orbital, jk_fit, spins, forces, budget, initial_density,
+                            initial_count, output, count, owner, one_electron_operator);
+}
+
+extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_reference_operator_identity_v1(
+    const generativeqc_focal_reference* owner, int* present, std::uint8_t* identity,
+    std::size_t identity_count) {
+  if (!owner || !present || !identity ||
+      identity_count != owner->one_electron_operator_identity.size())
+    return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+  *present = owner->one_electron_operator_present ? 1 : 0;
+  std::copy(owner->one_electron_operator_identity.begin(),
+            owner->one_electron_operator_identity.end(), identity);
+  return GENERATIVEQC_STATUS_SUCCESS;
 }
 
 extern "C" void generativeqc_focal_reference_destroy_v1(generativeqc_focal_reference* owner) {
@@ -601,8 +692,14 @@ extern "C" generativeqc_status generativeqc_focal_reference_permute_occupied_v1(
               restricted->orbital_energies, orders[0]);
     }
     *result = new generativeqc_focal_reference{
-        std::move(unrestricted), owner->jk, owner->backend, owner->device,
-        owner->refine_ecp_quadrature, std::move(restricted)};
+        std::move(unrestricted),
+        owner->jk,
+        owner->backend,
+        owner->device,
+        owner->refine_ecp_quadrature,
+        std::move(restricted),
+        owner->one_electron_operator_present,
+        owner->one_electron_operator_identity};
     return GENERATIVEQC_STATUS_SUCCESS;
   } catch (const std::length_error&) {
     return GENERATIVEQC_STATUS_OUT_OF_MEMORY;
@@ -645,6 +742,7 @@ extern "C" generativeqc_status generativeqc_focal_ucc_triples_v1(
   std::lock_guard lock(context->mutex);
   try {
     using namespace generativeqc;
+    if (const auto rejected = reject_operator_owner(*owner, context->last_detail)) return rejected;
     runtime::df_progress::Scope trace(
         "focal_ucc_triples", context->state.executed_backend == core::kCudaBackend ? "cuda" : "host");
     if (owner->backend != context->state.executed_backend ||
@@ -682,6 +780,7 @@ generativeqc_status focal_rcc_triples_values(
   std::lock_guard lock(context->mutex);
   try {
     using namespace generativeqc;
+    if (const auto rejected = reject_operator_owner(*owner, context->last_detail)) return rejected;
     runtime::df_progress::Scope trace(
         occupied_partition ? "focal_rcc_triples_occupied" : "focal_rcc_triples_energy", "cuda");
     if (!owner->uhf || !owner->uhf->source_identity ||
@@ -768,6 +867,7 @@ extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_rcc_triples_v
   context->lambda_telemetry.reset();
   try {
     using namespace generativeqc;
+    if (const auto rejected = reject_operator_owner(*owner, context->last_detail)) return rejected;
     runtime::df_progress::Scope trace(
         forces ? "focal_rcc_triples_force_sources_v2"
                : (occupied_partition ? "focal_rcc_triples_occupied_v2"
@@ -908,6 +1008,7 @@ extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_rcc_f12b_v1(
   context->lambda_telemetry.reset();
   try {
     using namespace generativeqc;
+    if (const auto rejected = reject_operator_owner(*owner, context->last_detail)) return rejected;
     runtime::df_progress::Scope trace(
         forces ? "focal_rcc_f12b_force_sources_v1" : "focal_rcc_f12b_energy_v1", "cuda");
     if (!owner->uhf || !owner->uhf->source_identity || !owner->rhf ||
@@ -1191,6 +1292,7 @@ extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_ucc_triples_v
   std::lock_guard lock(context->mutex);
   try {
     using namespace generativeqc;
+    if (const auto rejected = reject_operator_owner(*owner, context->last_detail)) return rejected;
     const auto backend = context->state.executed_backend;
     if (backend != context->state.requested_backend ||
         (backend != core::kCudaBackend && backend != core::kCpuReferenceBackend))
@@ -1347,6 +1449,7 @@ extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_ucc_f12b_v1(
   std::lock_guard lock(context->mutex);
   try {
     using namespace generativeqc;
+    if (const auto rejected = reject_operator_owner(*owner, context->last_detail)) return rejected;
     const auto backend = context->state.executed_backend;
     if (backend != context->state.requested_backend ||
         (backend != core::kCudaBackend && backend != core::kCpuReferenceBackend))

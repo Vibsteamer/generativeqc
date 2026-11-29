@@ -363,6 +363,60 @@ GENERATIVEQC_API generativeqc_status generativeqc_rcc_explicit_tf12_df_cuda_v1(
     uint32_t z2_mode, double geminal_scale, double* energy_out, double* breakdown_out,
     size_t breakdown_count);
 
+/** Contract symmetric AO weights with the nuclear derivative of a caller operator:
+ * gradient[3*A+k] = +d/dR_{A,k} sum_{mu,nu} weights[mu*nbf+nu] * V_{mu nu}(R) at the
+ * solved geometry, with basis centres moving with their nuclei and any external source
+ * held fixed. user is the operator's gradient_user. weights holds matrix_count = nbf*nbf
+ * finite row-major public-AO values in electrons, symmetric to rounding; gradient holds
+ * gradient_count = 3*natom zero-initialized values in Hartree/Bohr (derivatives, not
+ * forces). Overwrite every gradient value and return zero only when the contraction is
+ * complete. A nonzero return or a nonfinite value fails the calling entry before it
+ * publishes output. All buffers are borrowed until return. The call is synchronous on
+ * the calling thread and must neither throw, longjmp nor re-enter the calling context. */
+typedef int (*generativeqc_one_electron_operator_gradient_v1)(void* user, const double* weights,
+                                                              size_t matrix_count, double* gradient,
+                                                              size_t gradient_count);
+
+/** Caller-owned spin-independent one-electron operator V added to the core Hamiltonian.
+ * Initialize struct_size=sizeof(generativeqc_one_electron_operator_v1) and
+ * abi_version=GENERATIVEQC_ABI_VERSION; flags is reserved and must be zero. matrix holds
+ * matrix_count=nbf*nbf finite row-major public-AO Hartree values of the orbital system,
+ * symmetric to 1e-12 relative; it is copied before the solve. identity is the caller's
+ * 32-byte identity of the operator definition at this geometry and basis. gradient is
+ * required when forces=1 and is called with gradient_user. */
+typedef struct generativeqc_one_electron_operator_v1 {
+  size_t struct_size;
+  uint32_t abi_version;
+  uint32_t flags;
+  const double* matrix;
+  size_t matrix_count;
+  uint8_t identity[32];
+  generativeqc_one_electron_operator_gradient_v1 gradient;
+  void* gradient_user;
+} generativeqc_one_electron_operator_v1;
+
+/** Solve the focal DF-HF determinant of generativeqc_focal_df_reference_owned_v1 with the
+ * core Hamiltonian h+V. A NULL operator is exactly the owned_v1 call. The output layout is
+ * unchanged: its hcore block is h+V, Fock and orbitals include V, the energy includes
+ * tr(D V), and forces include -d/dR tr(D_total V) from at most one gradient callback, made
+ * with the total density after the final state and before any output is published. The
+ * operator copy and, with forces, its weight matrix count against budget. An orbital
+ * system with scalar X2C-1e is rejected. Every argument is checked before SCF work; on
+ * failure *owner is NULL and output is not written. The owner records the identity;
+ * owner consumers without operator support return GENERATIVEQC_STATUS_NOT_IMPLEMENTED. */
+GENERATIVEQC_API generativeqc_status generativeqc_focal_df_reference_operator_v1(
+    generativeqc_context* context, const generativeqc_system* orbital,
+    const generativeqc_system* jk_fit, int spins, int forces, size_t budget,
+    const double* initial_density, size_t initial_count,
+    const generativeqc_one_electron_operator_v1* one_electron_operator, double* output,
+    size_t count, generativeqc_focal_reference** owner);
+
+/** Report whether a focal owner carries a one-electron operator and copy its identity.
+ * identity_count must be 32; identity is zero-filled when present is zero. */
+GENERATIVEQC_API generativeqc_status generativeqc_focal_reference_operator_identity_v1(
+    const generativeqc_focal_reference* owner, int* present, uint8_t* identity,
+    size_t identity_count);
+
 #ifdef __cplusplus
 }
 #endif
