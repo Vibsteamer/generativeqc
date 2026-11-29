@@ -1,5 +1,6 @@
 #include "runtime/cuda_device_facts.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -227,18 +228,51 @@ cudaError_t selected_facts(int, CudaTargetInfo&, char (&)[256], bool&) noexcept 
 }
 #endif
 
+// A dedicated lock must not hold the allocation-ledger mutex across driver
+// calls, whose callbacks may retire registered resources. Owners' raises and
+// growth scopes' lowerings share it, so a release can never undo a concurrent
+// owner's raise. Context creation is infrequent; serializing across devices
+// avoids a stale ordinal cache.
+std::mutex& stack_limit_mutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+// Guarded by stack_limit_mutex(). Owners never retire their requests, and the
+// floor is not keyed by device: a release keeps every live pre-reservation
+// at the cost of retaining more backing in multi-device processes.
+std::size_t explicit_stack_floor = 0;
+
 }  // namespace
 
 cudaError_t cuda_ensure_stack_limit(std::size_t minimum_bytes) {
-  // A dedicated lock must not hold the allocation-ledger mutex across driver
-  // calls, whose callbacks may retire registered resources. Context creation
-  // is infrequent; serializing across devices avoids a stale ordinal cache.
-  static std::mutex limit_mutex;
-  std::lock_guard<std::mutex> lock(limit_mutex);
+  std::lock_guard<std::mutex> lock(stack_limit_mutex());
+  std::size_t current{};
+  auto status = cudaDeviceGetLimit(&current, cudaLimitStackSize);
+  if (status == cudaSuccess && current < minimum_bytes)
+    status = cudaDeviceSetLimit(cudaLimitStackSize, minimum_bytes);
+  if (status == cudaSuccess) explicit_stack_floor = std::max(explicit_stack_floor, minimum_bytes);
+  return status;
+}
+
+CudaStackGrowthScope::CudaStackGrowthScope() noexcept {
+  std::lock_guard<std::mutex> lock(stack_limit_mutex());
+  entry_status_ = cudaDeviceGetLimit(&entry_bytes_, cudaLimitStackSize);
+  active_ = true;
+}
+
+CudaStackGrowthScope::~CudaStackGrowthScope() { static_cast<void>(release()); }
+
+cudaError_t CudaStackGrowthScope::release() noexcept {
+  if (!active_) return cudaSuccess;
+  active_ = false;
+  if (entry_status_ != cudaSuccess) return entry_status_;
+  std::lock_guard<std::mutex> lock(stack_limit_mutex());
   std::size_t current{};
   const auto status = cudaDeviceGetLimit(&current, cudaLimitStackSize);
-  if (status != cudaSuccess || current >= minimum_bytes) return status;
-  return cudaDeviceSetLimit(cudaLimitStackSize, minimum_bytes);
+  const auto target = std::max(entry_bytes_, explicit_stack_floor);
+  if (status != cudaSuccess || current <= target) return status;
+  return cudaDeviceSetLimit(cudaLimitStackSize, target);
 }
 
 cudaError_t cuda_device_facts(int device, CudaTargetInfo& target, char (&name)[256]) noexcept {
