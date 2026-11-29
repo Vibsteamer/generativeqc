@@ -131,16 +131,15 @@ EcpData ecp_integrals(const core::System& system, unsigned radial, unsigned angu
       if (!system.atoms[center].ecp_core) continue;
       const auto& c = system.atoms[center].position;
       auto worker = [&](unsigned tid, const std::atomic<bool>& cancelled) {
-        const auto [r_begin, r_end] =
-            detail::static_radial_partition(radii.size(), nthreads, tid);
-        if (r_begin >= r_end) return;
+        const auto part = detail::strided_radial_partition(radii.size(), nthreads, tid);
+        if (part.empty()) return;
         std::vector<Jet> values(runtime::size_mul(n, sphere.size()));
         std::vector<Jet> projections(runtime::size_mul(n, projector_count));
         std::vector<std::size_t> active_aos;
         active_aos.reserve(n);
         auto& loc = loc_buf[tid];
         auto& nloc = nloc_buf[tid];
-        for (std::size_t ridx = r_begin; ridx < r_end; ++ridx) {
+        for (std::size_t ridx = part.start; ridx < part.end; ridx += part.step) {
           if (cancelled.load(std::memory_order_acquire)) break;
           const auto& radial_point = radii[ridx];
           double potentials[generated::ecp_max_projector_angular + 2];
@@ -355,15 +354,14 @@ std::vector<double> contract_weighted_ecp_derivative(const core::System& system,
       if (!system.atoms[center].ecp_core) continue;
       const auto& c = system.atoms[center].position;
       auto worker = [&](unsigned tid, const std::atomic<bool>& cancelled) {
-        const auto [r_begin, r_end] =
-            detail::static_radial_partition(radii.size(), nthreads, tid);
-        if (r_begin >= r_end) return;
+        const auto part = detail::strided_radial_partition(radii.size(), nthreads, tid);
+        if (part.empty()) return;
         std::vector<Jet> values(runtime::size_mul(n, sphere.size()));
         std::vector<Jet> projections(runtime::size_mul(n, projector_count));
         std::vector<std::size_t> active_aos;
         active_aos.reserve(n);
         auto& g = tgrad[tid];
-        for (std::size_t ridx = r_begin; ridx < r_end; ++ridx) {
+        for (std::size_t ridx = part.start; ridx < part.end; ridx += part.step) {
           if (cancelled.load(std::memory_order_acquire)) break;
           const auto& radial_point = radii[ridx];
           double potentials[generated::ecp_max_projector_angular + 2];
