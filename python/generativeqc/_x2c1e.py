@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ctypes as ct
+import functools
+import threading
 import time
-from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -21,8 +23,11 @@ from ._f12_frozen_core import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
+    from typing_extensions import Self
+
+    from ._x2c1e_device import DeltaSrDevice
     from .basis import BasisSet
 
 # A speed_of_light argument of 0 selects this value; the native ABI rejects
@@ -311,6 +316,166 @@ def x2c1e_weighted_gradient(
             context=ctx,
         )
     return out
+
+
+_STATE_ABI_LOCK = threading.Lock()
+
+
+def _bind_state_entries(lib: ct.CDLL) -> ct.CDLL:
+    """Declare the retained X2C-1e state and CPU DF worker entries on lib once."""
+    if getattr(lib, "_generativeqc_x2c1e_state_v1", False):
+        return lib
+    with _STATE_ABI_LOCK:
+        if getattr(lib, "_generativeqc_x2c1e_state_v1", False):
+            return lib
+        vp, sp, dp = ct.c_void_p, ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_double)
+        prototypes = {
+            "generativeqc_x2c1e_state_create_v1": (
+                [vp, vp, ct.c_uint32, ct.c_double, ct.POINTER(vp)],
+                ct.c_int,
+            ),
+            "generativeqc_x2c1e_state_hcore_v1": ([vp, vp, ct.c_int, dp, ct.c_size_t], ct.c_int),
+            "generativeqc_x2c1e_state_weighted_gradient_v1": (
+                [vp, vp, ct.c_int, dp, ct.c_size_t, dp, ct.c_size_t],
+                ct.c_int,
+            ),
+            "generativeqc_x2c1e_state_info_v1": ([vp, vp, sp, sp, sp, sp], ct.c_int),
+            "generativeqc_x2c1e_state_destroy_v1": ([vp], None),
+            "generativeqc_df_cpu_worker_threads_v1": (
+                [ct.c_uint32, ct.POINTER(ct.c_uint32)],
+                ct.c_int,
+            ),
+        }
+        for name, (argtypes, restype) in prototypes.items():
+            function = getattr(lib, name)
+            function.argtypes = argtypes
+            function.restype = restype
+        lib._generativeqc_x2c1e_state_v1 = True
+    return lib
+
+
+class X2c1eState:
+    """Retained native X2C-1e state of one orbital system at one geometry.
+
+    The state owns its CPU context, is built once and then serves Delta h and
+    any number of adjoint contractions. Use one instance from one thread at a
+    time; separate instances may run on separate threads concurrently.
+    """
+
+    def __init__(
+        self,
+        atoms: Sequence[Atom],
+        basis: BasisSet,
+        *,
+        mode: X2c1eModeName = "dlu1e",
+        speed_of_light: float = 0.0,
+        charge: int = 0,
+        multiplicity: int = 1,
+    ) -> None:
+        self.nbf = _ao_count(atoms, basis)
+        self.natom = len(atoms)
+        self._owners = ExitStack()
+        try:
+            lib, ctx, sys_h, _ = _create_cpu_context_and_system(
+                self._owners, atoms, basis, charge=charge, multiplicity=multiplicity
+            )
+            _bind_state_entries(lib)
+            handle = ct.c_void_p()
+            _native.check(
+                lib,
+                lib.generativeqc_x2c1e_state_create_v1(
+                    ctx,
+                    sys_h,
+                    ct.c_uint32(_mode_code(mode)),
+                    ct.c_double(float(speed_of_light)),
+                    ct.byref(handle),
+                ),
+                context=ctx,
+            )
+            self._owners.callback(lib.generativeqc_x2c1e_state_destroy_v1, handle)
+        except BaseException:
+            self._owners.close()
+            raise
+        self._lib, self._ctx, self._handle = lib, ctx, handle
+
+    def _live(self) -> ct.c_void_p:
+        if self._handle is None:
+            raise RuntimeError("the X2C-1e state is closed")
+        return self._handle
+
+    def hcore(self, *, delta_only: bool) -> np.ndarray:
+        """Return h_X2C without V_ECP or, with delta_only, Delta h_SR."""
+        out = np.empty((self.nbf, self.nbf), dtype=np.float64)
+        _native.check(
+            self._lib,
+            self._lib.generativeqc_x2c1e_state_hcore_v1(
+                self._ctx, self._live(), ct.c_int(int(delta_only)), _double_ptr(out),
+                ct.c_size_t(out.size),
+            ),
+            context=self._ctx,
+        )
+        return out
+
+    def weighted_gradient(self, hcore_weights: np.ndarray, *, delta_only: bool) -> np.ndarray:
+        """Return +d/dR Tr(W_h h_X2C) or, with delta_only, +d/dR Tr(W_h Delta h_SR)."""
+        w = np.ascontiguousarray(hcore_weights, dtype=np.float64)
+        if w.shape != (self.nbf, self.nbf):
+            raise ValueError(f"Expected hcore_weights shape {(self.nbf, self.nbf)}, got {w.shape}")
+        out = np.empty((self.natom, 3), dtype=np.float64)
+        _native.check(
+            self._lib,
+            self._lib.generativeqc_x2c1e_state_weighted_gradient_v1(
+                self._ctx, self._live(), ct.c_int(int(delta_only)), _double_ptr(w),
+                ct.c_size_t(w.size), _double_ptr(out), ct.c_size_t(out.size),
+            ),
+            context=self._ctx,
+        )
+        return out
+
+    def info(self) -> dict[str, int]:
+        """Report AO, primitive and atom counts and the bytes of retained matrices."""
+        values = [ct.c_size_t() for _ in range(4)]
+        _native.check(
+            self._lib,
+            self._lib.generativeqc_x2c1e_state_info_v1(
+                self._ctx, self._live(), *(ct.byref(v) for v in values)
+            ),
+            context=self._ctx,
+        )
+        keys = ("contracted_count", "primitive_count", "atom_count", "retained_bytes")
+        return {k: int(v.value) for k, v in zip(keys, values, strict=True)}
+
+    def close(self) -> None:
+        self._handle = None
+        self._owners.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+@functools.cache
+def _df_threads_library() -> ct.CDLL:
+    return _bind_state_entries(_native.load_library())
+
+
+@contextmanager
+def df_cpu_worker_threads(threads: int) -> Iterator[None]:
+    """Bound the native CPU DF workers of the calling thread; 0 selects min(hardware threads, 8).
+
+    DF integral values and derivatives are independent of the bound.
+    """
+    if isinstance(threads, bool) or not isinstance(threads, int) or not 0 <= threads <= 4096:
+        raise ValueError("CPU DF worker threads must be an integer in [0, 4096]")
+    lib = _df_threads_library()
+    previous = ct.c_uint32()
+    _native.check(lib, lib.generativeqc_df_cpu_worker_threads_v1(threads, ct.byref(previous)))
+    try:
+        yield
+    finally:
+        lib.generativeqc_df_cpu_worker_threads_v1(previous.value, None)
 
 
 def one_electron_integrals_cpu(
@@ -1518,9 +1683,44 @@ def _partition_df_hf_core(
     ), frame
 
 
+DELTA_SR_WORK_COUNTS = (
+    "scf_solves",
+    "mp2_energy_evaluations",
+    "mp2_weight_evaluations",
+    "hf_weight_evaluations",
+    "df_derivative_contractions",
+    "one_electron_derivative_contractions",
+    "one_electron_jacobian_builds",
+    "x2c_state_builds",
+    "x2c_adjoint_contractions",
+)
+
+
+def delta_sr_cpu_host_bytes(nbf: int, naux_jk: int, naux_mp2: int, *, same_fit: bool) -> int:
+    """Upper bound of the peak host bytes of the host Delta-SR route with forces."""
+    naux = naux_jk if same_fit else naux_jk + naux_mp2
+    return 6 * nbf * nbf * naux * 8 + (256 << 20)
+
+
+def _occupations(
+    atoms: Sequence[Atom], basis: BasisSet, charge: int, multiplicity: int
+) -> tuple[int, int]:
+    nelec = (
+        sum(a.atomic_number - basis.by_element[a.atomic_number].ecp_core_electrons for a in atoms)
+        - charge
+    )
+    nalpha = (nelec + (multiplicity - 1)) // 2
+    return (nalpha, nelec - nalpha)
+
+
 @dataclass(frozen=True)
 class DeltaSrResult:
-    """Complete pure additive scalar-relativistic Delta-SR (DF-HF & DF-MP2) E & optional F result."""
+    """Complete pure additive scalar-relativistic Delta-SR (DF-HF & DF-MP2) E & optional F result.
+
+    delta_sr_backend names the route that produced the values ("cpu_reference" is the device
+    route on host reference kernels); fallback_reason is set when a requested CUDA evaluation
+    was answered by the host route. work_counts uses the keys of DELTA_SR_WORK_COUNTS.
+    """
 
     mode: X2c1eModeName
     correlation_space: str
@@ -1544,6 +1744,11 @@ class DeltaSrResult:
     frozen_core_definition_version: int | None = None
     frozen_nr: FrozenOccupiedFrame | None = None
     frozen_sr: FrozenOccupiedFrame | None = None
+    delta_sr_backend: Literal["cpu", "cuda", "cpu_reference"] = "cpu"
+    fallback_reason: str | None = None
+    frozen_occupied: tuple[int, int] = (0, 0)
+    work_counts: dict[str, int] = field(default_factory=dict)
+    telemetry: dict[str, Any] = field(default_factory=dict)
 
 
 def evaluate_delta_sr(
@@ -1561,32 +1766,120 @@ def evaluate_delta_sr(
     forces: bool = True,
     return_component_forces: bool = False,
     include_hf_forces: bool = True,
+    backend: Literal["cpu", "cuda"] = "cpu",
+    device: DeltaSrDevice | None = None,
+    cpu_threads: int = 0,
 ) -> DeltaSrResult:
     """Evaluate pure additive Delta-SR at both DF-HF and DF-MP2 levels sharing 2e DF integrals.
 
-    All 1e (S, T, V, W, ECP, X2C-1e), 2e DF ((P|Q), (mu nu|P)), and nuclear derivatives
-    are computed strictly by native GenerativeQC C++ kernels (zero PySCF calls).
-    Supports 'all-active', 'frozen-core' (FC4), 'frozen-core-spd' (FC9), 'cv-active',
-    and explicit 'frozen:<n>' correlation spaces consistent with `_f12_frozen_core`.
+    backend="cpu" computes all 1e (S, T, V, W, ECP, X2C-1e), 2e DF ((P|Q), (mu nu|P)), and
+    nuclear derivatives strictly with native GenerativeQC C++ kernels (zero PySCF calls).
+    backend="cuda" evaluates the same quantities on device.provider (see _x2c1e_device);
+    component forces stay a host-route diagnostic. A device capacity refusal is answered by
+    the host route when device.capacity_fallback="cpu", reported in delta_sr_backend and
+    fallback_reason. cpu_threads bounds the native CPU DF workers of the host route (0 keeps
+    min(hardware threads, 8)). Both routes resolve frozen orbitals with `_f12_frozen_core`
+    for 'all-active', 'frozen-core' (FC4), 'frozen-core-spd' (FC9), 'cv-active' and
+    'frozen:<n>'.
     """
-    t0 = time.perf_counter()
     unrestricted = (multiplicity != 1) if root_id is None else (root_id == "uhf")
     if not unrestricted and multiplicity != 1:
         raise ValueError("RHF requires multiplicity == 1")
-    nelec = sum(
-        a.atomic_number - orbital_basis.by_element[a.atomic_number].ecp_core_electrons
-        for a in atoms
-    ) - charge
-    nalpha = (nelec + (multiplicity - 1)) // 2
-    nbeta = nelec - nalpha
-    nocc = (nalpha, nbeta)
-    resolve_frozen_occupied_for_atoms(
+    if isinstance(cpu_threads, bool) or not isinstance(cpu_threads, int) or cpu_threads < 0:
+        raise ValueError("cpu_threads must be a nonnegative integer")
+    nocc = _occupations(atoms, orbital_basis, charge, multiplicity)
+    frozen = resolve_frozen_occupied_for_atoms(
         atoms,
         orbital_basis,
         nocc,
         correlation_space,
         root_id="uhf" if unrestricted else "rhf",
     )
+    host = {
+        "atoms": atoms,
+        "orbital_basis": orbital_basis,
+        "jk_fit_basis": jk_fit_basis,
+        "mp2_fit_basis": mp2_fit_basis,
+        "charge": charge,
+        "multiplicity": multiplicity,
+        "unrestricted": unrestricted,
+        "nocc": nocc,
+        "frozen": frozen,
+        "mode": mode,
+        "speed_of_light": speed_of_light,
+        "correlation_space": correlation_space,
+        "forces": forces,
+        "include_hf_forces": include_hf_forces,
+    }
+    if backend == "cpu":
+        if device is not None:
+            raise ValueError("a DeltaSrDevice applies to backend='cuda' only")
+        with df_cpu_worker_threads(cpu_threads):
+            return _evaluate_delta_sr_cpu(**host, return_component_forces=return_component_forces)
+    if backend != "cuda":
+        raise ValueError("Delta-SR backend must be 'cpu' or 'cuda'")
+
+    from ._x2c1e_device import (
+        DeltaSrDevice,
+        DeltaSrDeviceRefusal,
+        DeltaSrScfNotConverged,
+        available_host_bytes,
+        evaluate_delta_sr_device,
+    )
+
+    if not isinstance(device, DeltaSrDevice):
+        raise TypeError("backend='cuda' requires a DeltaSrDevice")
+    if return_component_forces:
+        raise ValueError("component forces are a host-route diagnostic; use backend='cpu'")
+    try:
+        return evaluate_delta_sr_device(**host, device=device)
+    except DeltaSrDeviceRefusal as exc:
+        if device.capacity_fallback != "cpu":
+            raise
+        reason = f"capacity: {exc}"
+    except DeltaSrScfNotConverged as exc:
+        if device.scf_failure != "cpu":
+            raise
+        reason = f"scf_not_converged: {exc}"
+    same_fit = jk_fit_basis.identity == mp2_fit_basis.identity
+    need = delta_sr_cpu_host_bytes(
+        _ao_count(atoms, orbital_basis),
+        _ao_count(atoms, jk_fit_basis),
+        _ao_count(atoms, mp2_fit_basis),
+        same_fit=same_fit,
+    )
+    available = available_host_bytes()
+    if forces and need > available:
+        raise MemoryError(
+            f"Delta-SR has no bounded route: {reason}; the host route needs {need >> 20} MiB "
+            f"and {available >> 20} MiB are available"
+        )
+    with df_cpu_worker_threads(cpu_threads):
+        result = _evaluate_delta_sr_cpu(**host, return_component_forces=False)
+    return replace(result, fallback_reason=reason)
+
+
+def _evaluate_delta_sr_cpu(
+    *,
+    atoms: Sequence[Atom],
+    orbital_basis: BasisSet,
+    jk_fit_basis: BasisSet,
+    mp2_fit_basis: BasisSet,
+    charge: int,
+    multiplicity: int,
+    unrestricted: bool,
+    nocc: tuple[int, int],
+    frozen: tuple[int, int],
+    mode: X2c1eModeName,
+    speed_of_light: float,
+    correlation_space: str,
+    forces: bool,
+    include_hf_forces: bool,
+    return_component_forces: bool,
+) -> DeltaSrResult:
+    """Host route of evaluate_delta_sr."""
+    t0 = time.perf_counter()
+    counts = dict.fromkeys(DELTA_SR_WORK_COUNTS, 0)
 
     # 1. Native 1e (NR + ECP) + X2C-1e delta hcore
     t_1e = time.perf_counter()
@@ -1606,6 +1899,7 @@ def evaluate_delta_sr(
             multiplicity=multiplicity,
         )
     )
+    counts["x2c_state_builds"] += int(mode != "none")
     hcore_sr = hcore_nr + delta_h
     dt_1e = time.perf_counter() - t_1e
 
@@ -1653,6 +1947,7 @@ def evaluate_delta_sr(
             initial_densities=hf_nr.densities,
         )
     )
+    counts["scf_solves"] += 1 if zero_delta_h else 2
     hf_nr, frozen_nr = _partition_df_hf_core(
         atoms, orbital_basis, overlap, hf_nr, correlation_space,
     )
@@ -1677,6 +1972,7 @@ def evaluate_delta_sr(
         e_corr_nr, _ = _df_mp2_energy_and_weights(
             hf_nr, jk_factor, mp2_factor, frozen, need_weights=False
         )
+        counts["mp2_energy_evaluations"] += 1
         e_corr_sr = e_corr_nr
         dt_mp2 = time.perf_counter() - t_mp2
         if forces:
@@ -1713,6 +2009,8 @@ def evaluate_delta_sr(
             frozen_core_definition_version=FROZEN_CORE_DEFINITION_VERSION,
             frozen_nr=frozen_nr,
             frozen_sr=frozen_sr,
+            frozen_occupied=frozen,
+            work_counts=counts,
         )
 
     if not forces or return_component_forces:
@@ -1722,6 +2020,7 @@ def evaluate_delta_sr(
         e_corr_sr, w_mp2_sr = _df_mp2_energy_and_weights(
             hf_sr, jk_factor, mp2_factor, frozen, need_weights=forces
         )
+        counts["mp2_weight_evaluations" if forces else "mp2_energy_evaluations"] += 2
         dt_mp2 = time.perf_counter() - t_mp2
     else:
         # Memory-bounded in-place streaming accumulation of (SR - NR) 3-center weights!
@@ -1765,6 +2064,7 @@ def evaluate_delta_sr(
         dw_mp2_jk_m += w_mp2_sr.jk_metric
         dw_mp2_m += w_mp2_sr.mp2_metric
         del w_mp2_sr
+        counts["mp2_weight_evaluations"] += 2
         dw_mp2_jk_a = dw_mp2_jk_a_2d.reshape(nbf, nbf, naux_jk)
         dw_mp2_a = None if same_fit else dw_mp2_a_2d.reshape(nbf, nbf, naux_mp2)
         dt_mp2 = time.perf_counter() - t_mp2
@@ -1772,6 +2072,7 @@ def evaluate_delta_sr(
     # 5. Analytic nuclear forces via combined difference-weight pullback!
     if forces:
         t_grad = time.perf_counter()
+        counts["hf_weight_evaluations"] += 2
         if not return_component_forces and not include_hf_forces:
             w_hf_nr = _df_hf_weights(
                 hf_nr, jk_factor, accum_jk_a_2d=dw_mp2_jk_a_2d, accum_sign=-1.0
@@ -1805,6 +2106,12 @@ def evaluate_delta_sr(
                 include_nuclear_repulsion=inc_nuc,
                 charge=charge,
                 multiplicity=multiplicity,
+            )
+            counts["one_electron_derivative_contractions"] += 1
+            counts["x2c_state_builds"] += int(x2c_mode != "none")
+            counts["x2c_adjoint_contractions"] += int(x2c_mode != "none")
+            counts["df_derivative_contractions"] += (
+                2 if not same_fit and w_mp2_m is not None and w_mp2_a is not None else 1
             )
             if same_fit and w_mp2_m is not None and w_mp2_a is not None:
                 g = g + df_gradient_cpu(
@@ -1892,6 +2199,12 @@ def evaluate_delta_sr(
                     include_nuclear_repulsion=False,
                     charge=charge,
                     multiplicity=multiplicity,
+                )
+                counts["one_electron_derivative_contractions"] += 1
+                counts["x2c_state_builds"] += int(mode != "none")
+                counts["x2c_adjoint_contractions"] += int(mode != "none")
+                counts["df_derivative_contractions"] += (
+                    2 if not same_fit and dw_mp2_m_in is not None and dw_mp2_a_in is not None else 1
                 )
                 if mode != "none":
                     g = g + x2c1e_weighted_gradient(
@@ -1998,6 +2311,8 @@ def evaluate_delta_sr(
             "gradient_s": dt_grad,
             "total_s": dt_total,
         },
+        frozen_occupied=frozen,
+        work_counts=counts,
     )
 
 

@@ -444,3 +444,59 @@ def test_analytic_delta_sr_forces_vs_two_step_fd(
         assert abs(res_fast.delta_forces_mp2[ia, ax] - fd_mp2) < 1e-8, (
             f"{label} ({ia},{ax}) DF-MP2 FD mismatch: analytic={res_fast.delta_forces_mp2[ia, ax]} fd={fd_mp2}"
         )
+
+
+def test_delta_sr_device_cuda_binds_explicit_positive_budget(monkeypatch) -> None:
+    """CUDA Delta-SR must forward provider.budget_mib << 20 to bind_delta_cv_native."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import generativeqc._f12_cv_dfmp2_native as cv_native
+    from generativeqc._x2c1e_device import DeltaSrDevice, evaluate_delta_sr_device
+
+    class _StopAfterBind(RuntimeError):
+        pass
+
+    observed: dict[str, object] = {}
+
+    def _fake_bind(library, *, host_reference: bool, budget_bytes: int = 0):
+        observed["library"] = library
+        observed["host_reference"] = host_reference
+        observed["budget_bytes"] = budget_bytes
+        raise _StopAfterBind("captured")
+
+    monkeypatch.setattr(cv_native, "bind_delta_cv_native", _fake_bind)
+
+    atoms = [Atom(1, (0.0, 0.0, 0.0)), Atom(1, (0.0, 0.0, 1.4))]
+    orb = build_unc_x2c_basis_from_bse(["H", "H"], ae_basis_name="x2c-svpall")
+    jk = build_aux_basis_from_bse(["H", "H"], "jk_fit")
+    provider = SimpleNamespace(
+        budget_mib=4096,
+        shell_library=Path("/fake/libfocal_shell_i.so"),
+        metric_library=Path("/fake/libmetric.so"),
+        canonical_library=Path("/fake/libcanonical.so"),
+    )
+    device = DeltaSrDevice(provider=provider, focal_backend="cuda", host_bytes_limit=1 << 34)
+
+    with pytest.raises(_StopAfterBind):
+        evaluate_delta_sr_device(
+            atoms=atoms,
+            orbital_basis=orb,
+            jk_fit_basis=jk,
+            mp2_fit_basis=jk,
+            charge=0,
+            multiplicity=1,
+            unrestricted=False,
+            nocc=(1, 1),
+            frozen=(0, 0),
+            mode="none",
+            speed_of_light=137.035999084,
+            correlation_space="all-active",
+            forces=True,
+            include_hf_forces=True,
+            device=device,
+        )
+
+    assert observed["host_reference"] is False
+    assert observed["budget_bytes"] == (4096 << 20)
+    assert observed["library"] == Path("/fake/libfocal_shell_i.so")

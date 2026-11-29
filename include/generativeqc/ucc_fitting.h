@@ -417,6 +417,47 @@ GENERATIVEQC_API generativeqc_status generativeqc_focal_reference_operator_ident
     const generativeqc_focal_reference* owner, int* present, uint8_t* identity,
     size_t identity_count);
 
+/** Opaque immutable scalar-relativistic X2C-1e state of one orbital system at one geometry. */
+typedef struct generativeqc_x2c1e_state generativeqc_x2c1e_state;
+
+/** Build the X2C-1e state of system once. mode and speed_of_light are interpreted as in
+ * generativeqc_system_set_x2c1e_v1; the system's own X2C-1e setting is ignored. The state
+ * keeps no reference to context or system. Its build and every contraction execute
+ * synchronously on the calling thread, so separate contexts may use separate states
+ * concurrently. On failure *state is NULL. */
+GENERATIVEQC_API generativeqc_status generativeqc_x2c1e_state_create_v1(
+    generativeqc_context* context, const generativeqc_system* system, uint32_t mode,
+    double speed_of_light, generativeqc_x2c1e_state** state);
+
+/** Copy h_X2C without V_ECP or, with delta_only, Delta h_SR = h_X2C - T - V (nbf*nbf values);
+ * equal to generativeqc_system_x2c1e_hcore_v1 on the same system. */
+GENERATIVEQC_API generativeqc_status generativeqc_x2c1e_state_hcore_v1(
+    generativeqc_context* context, const generativeqc_x2c1e_state* state, int delta_only,
+    double* hcore_out, size_t matrix_count);
+
+/** Contract finite weights: +d/dR Tr(W_h h_X2C) or, with delta_only, +d/dR Tr(W_h Delta h_SR)
+ * into 3*natom values; equal to generativeqc_system_x2c1e_weighted_gradient_v1 on the same
+ * system. */
+GENERATIVEQC_API generativeqc_status generativeqc_x2c1e_state_weighted_gradient_v1(
+    generativeqc_context* context, const generativeqc_x2c1e_state* state, int delta_only,
+    const double* hcore_weights, size_t matrix_count, double* gradient_out, size_t gradient_count);
+
+/** Report the contracted and primitive AO counts, the atom count and the bytes of retained
+ * matrices. Any output may be NULL. */
+GENERATIVEQC_API generativeqc_status generativeqc_x2c1e_state_info_v1(
+    generativeqc_context* context, const generativeqc_x2c1e_state* state, size_t* contracted_count,
+    size_t* primitive_count, size_t* atom_count, size_t* retained_bytes);
+
+/** Release a state; NULL is a no-op. */
+GENERATIVEQC_API void generativeqc_x2c1e_state_destroy_v1(generativeqc_x2c1e_state* state);
+
+/** Bound the CPU workers of generativeqc_system_df_integrals_cpu_v1 and
+ * generativeqc_system_df_gradient_cpu_v1 called from this thread to worker_threads <= 4096;
+ * 0 restores min(hardware threads, 8). previous, if not NULL, receives the old bound. Both
+ * results are independent of the bound. */
+GENERATIVEQC_API generativeqc_status generativeqc_df_cpu_worker_threads_v1(
+    uint32_t worker_threads, uint32_t* previous);
+
 #ifdef __cplusplus
 }
 #endif
