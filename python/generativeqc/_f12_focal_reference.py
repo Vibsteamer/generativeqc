@@ -377,6 +377,7 @@ def df_reference(
     forces: bool = True,
     budget_mib: int = 512,
     seed: FocalReferenceSeed | None = None,
+    initial_density: np.ndarray | None = None,
     x2c1e_mode: str = "none",
     x2c1e_speed_of_light: float = 0.0,
     one_electron_operator: FocalOneElectronOperator | None = None,
@@ -408,6 +409,8 @@ def df_reference(
     """
     if seed is not None and not isinstance(seed, FocalReferenceSeed):
         raise TypeError("seed must be a FocalReferenceSeed")
+    if seed is not None and initial_density is not None:
+        raise ValueError("df_reference accepts either seed or initial_density, not both")
     if request.backend not in ("cpu_reference", "cuda"):
         raise ValueError("DF focal reference requires an explicit CPU or CUDA backend")
     if request.root_id not in ("rhf", "uhf") or (
@@ -483,12 +486,30 @@ def df_reference(
         raise MemoryError("DF focal reference output exceeds its numeric budget")
     if op is not None and op.matrix.shape != (n, n):
         raise ValueError(f"one-electron operator matrix must have shape {(n, n)}")
+    direct_density: np.ndarray | None = None
+    if initial_density is not None:
+        raw_density = np.asarray(initial_density)
+        allowed_shapes = (
+            ((n, n), (1, n, n), (n * n,))
+            if spin == 1
+            else ((2, n, n), (2 * n * n,))
+        )
+        if (
+            raw_density.dtype != np.float64
+            or raw_density.shape not in allowed_shapes
+            or not np.isfinite(raw_density).all()
+        ):
+            raise ValueError(
+                f"initial_density must be a finite float64 array with shape in {allowed_shapes}"
+            )
+        direct_density = np.ascontiguousarray(raw_density, dtype=np.float64).ravel()
     with ExitStack() as owners:
         owners.callback(calc.clear_cache)
         lib = calc._library
+        has_seed = seed is not None or direct_density is not None
         name = (
             "generativeqc_focal_df_reference_v1"
-            if seed is None
+            if not has_seed
             else "generativeqc_focal_df_reference_seeded_v1"
         )
         owned = getattr(lib, "generativeqc_focal_df_reference_owned_v1", None)
@@ -504,7 +525,7 @@ def df_reference(
         signature = [ct.c_void_p] * 3 + [ct.c_int, ct.c_int, ct.c_size_t]
         if owned is not None:
             signature.extend([ct.c_void_p, ct.c_size_t])
-        elif seed is not None:
+        elif has_seed:
             signature.extend([array, ct.c_size_t])
         if op is not None:
             signature.append(ct.POINTER(_OneElectronOperatorV1))
@@ -547,6 +568,12 @@ def df_reference(
         arguments = (None, 0) if owned is not None else ()
         if seed is not None:
             density, cross = seed._project(request, calc, budget)
+            arguments = (
+                density.ctypes.data if owned is not None else density,
+                density.size,
+            )
+        elif direct_density is not None:
+            density = direct_density
             arguments = (
                 density.ctypes.data if owned is not None else density,
                 density.size,

@@ -164,6 +164,14 @@ class PreparedFockPlan {
   bool matches_system(const core::System& system) const noexcept;
   DirectJkMatrices build(const std::vector<double>& density,
                          const std::vector<double>& beta = {}) const;
+  /** Build J/K using row-major occupied orbital factors (nbf x rank) for CUDA DF
+   * exchange when available; transparently falls back to build(density, beta)
+   * on CPU, exact-direct, or non-DF plans. */
+  DirectJkMatrices build_occupied(const std::vector<double>& density,
+                                  const std::vector<double>& alpha_occupied, std::size_t alpha_rank,
+                                  const std::vector<double>& beta = {},
+                                  const std::vector<double>& beta_occupied = {},
+                                  std::size_t beta_rank = 0) const;
   std::vector<double> energy_derivative(const std::vector<double>& density,
                                         const std::vector<double>& beta = {}) const;
   FockEnergyDerivativeComponents energy_derivative_components(

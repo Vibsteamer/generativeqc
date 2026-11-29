@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -11,6 +12,11 @@
 #include "integrals/s_integrals.hpp"
 #include "integrals/x2c1e.hpp"
 #include "molecule/basis.hpp"
+
+struct generativeqc_x2c1e_state {
+  std::shared_ptr<const generativeqc::integrals::X2c1eState> state;
+  std::size_t atom_count{};
+};
 
 namespace {
 double resolve_speed_of_light(double c) {
@@ -239,6 +245,100 @@ generativeqc_status generativeqc_system_one_electron_integrals_cpu_v1(
   } catch (...) {
     return generativeqc::api::map_exception(&context->last_detail);
   }
+}
+
+generativeqc_status generativeqc_x2c1e_state_create_v1(generativeqc_context* context,
+                                                       const generativeqc_system* system,
+                                                       uint32_t mode, double speed_of_light,
+                                                       generativeqc_x2c1e_state** state) {
+  if (state) *state = nullptr;
+  if (!context || !system || !state) return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+  std::lock_guard<std::recursive_mutex> lock(context->mutex);
+  try {
+    const auto n = generativeqc::molecule::ao_count(system->data);
+    if (!n || n > std::numeric_limits<std::size_t>::max() / n)
+      return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+    auto handle = std::make_unique<generativeqc_x2c1e_state>();
+    handle->state = generativeqc::integrals::build_x2c1e_state(
+        system->data, resolve_x2c1e_mode(mode), resolve_speed_of_light(speed_of_light));
+    handle->atom_count = system->data.atoms.size();
+    *state = handle.release();
+    return GENERATIVEQC_STATUS_SUCCESS;
+  } catch (...) {
+    return generativeqc::api::map_exception(&context->last_detail);
+  }
+}
+
+generativeqc_status generativeqc_x2c1e_state_hcore_v1(generativeqc_context* context,
+                                                      const generativeqc_x2c1e_state* state,
+                                                      int delta_only, double* hcore_out,
+                                                      size_t matrix_count) {
+  if (!context || !state || !state->state || !hcore_out)
+    return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+  std::lock_guard<std::recursive_mutex> lock(context->mutex);
+  try {
+    const auto& src = delta_only ? state->state->hcore_delta : state->state->hcore_no_ecp;
+    if (matrix_count != src.size()) return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+    std::copy(src.begin(), src.end(), hcore_out);
+    return GENERATIVEQC_STATUS_SUCCESS;
+  } catch (...) {
+    return generativeqc::api::map_exception(&context->last_detail);
+  }
+}
+
+generativeqc_status generativeqc_x2c1e_state_weighted_gradient_v1(
+    generativeqc_context* context, const generativeqc_x2c1e_state* state, int delta_only,
+    const double* hcore_weights, size_t matrix_count, double* gradient_out,
+    size_t gradient_count) {
+  if (!context || !state || !state->state || !hcore_weights || !gradient_out)
+    return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+  std::lock_guard<std::recursive_mutex> lock(context->mutex);
+  try {
+    const auto& st = *state->state;
+    if (matrix_count != st.n_contr * st.n_contr || gradient_count != 3U * state->atom_count)
+      return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+    if (!std::all_of(hcore_weights, hcore_weights + matrix_count,
+                     [](double w) { return std::isfinite(w); }))
+      throw std::invalid_argument("X2C-1e hcore weights must be finite");
+    const auto grad = generativeqc::integrals::contract_weighted_x2c1e_hcore_derivative(
+        st, std::span<const double>(hcore_weights, matrix_count), delta_only != 0);
+    // A state without an X2C model retains no atoms; its derivative is identically zero.
+    if (grad.empty()) {
+      std::fill_n(gradient_out, gradient_count, 0.0);
+    } else if (grad.size() == gradient_count) {
+      std::copy(grad.begin(), grad.end(), gradient_out);
+    } else {
+      throw std::runtime_error("X2C-1e state gradient disagrees with its atom count");
+    }
+    return GENERATIVEQC_STATUS_SUCCESS;
+  } catch (...) {
+    return generativeqc::api::map_exception(&context->last_detail);
+  }
+}
+
+generativeqc_status generativeqc_x2c1e_state_info_v1(generativeqc_context* context,
+                                                     const generativeqc_x2c1e_state* state,
+                                                     size_t* contracted_count,
+                                                     size_t* primitive_count, size_t* atom_count,
+                                                     size_t* retained_bytes) {
+  if (!context || !state || !state->state) return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+  std::lock_guard<std::recursive_mutex> lock(context->mutex);
+  const auto& st = *state->state;
+  if (contracted_count) *contracted_count = st.n_contr;
+  if (primitive_count) *primitive_count = st.n_prim;
+  if (atom_count) *atom_count = state->atom_count;
+  if (retained_bytes) *retained_bytes = generativeqc::integrals::x2c1e_state_retained_bytes(st);
+  return GENERATIVEQC_STATUS_SUCCESS;
+}
+
+void generativeqc_x2c1e_state_destroy_v1(generativeqc_x2c1e_state* state) { delete state; }
+
+generativeqc_status generativeqc_df_cpu_worker_threads_v1(uint32_t worker_threads,
+                                                          uint32_t* previous) {
+  if (worker_threads > 4096U) return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+  const unsigned old = generativeqc::integrals::set_df_worker_threads(worker_threads);
+  if (previous) *previous = old;
+  return GENERATIVEQC_STATUS_SUCCESS;
 }
 
 }  // extern "C"

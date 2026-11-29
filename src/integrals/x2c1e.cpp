@@ -1999,6 +1999,22 @@ std::shared_ptr<const X2c1eState> build_x2c1e_state(const core::System& system, 
   return state;
 }
 
+std::size_t x2c1e_state_retained_bytes(const X2c1eState& state) noexcept {
+  const auto& m = state.metric;
+  const std::vector<double>* parts[] = {
+      &state.contraction,  &state.hcore_no_ecp,    &state.hcore_delta,     &state.x_mat,
+      &state.dx_mat,       &state.xw_mat,          &state.ul_mat,          &state.us_mat,
+      &state.uw_mat,       &state.h_nesc,          &state.t_prim,          &state.w_prim,
+      &m.s_evals,          &m.s_evecs,             &m.s_disc_evals,        &m.s_disc_evecs,
+      &m.snesc_v,          &m.snesc_ret_disc,      &m.k_evals,             &m.k_evecs,
+      &m.k_disc_evals,     &m.k_disc_evecs,        &m.r_mat,               &state.dirac_evals_neg,
+      &state.dirac_evals_pos, &state.dirac_evecs_neg, &state.dirac_evecs_pos, &state.dirac_al_inv,
+  };
+  std::size_t values = 0;
+  for (const auto* part : parts) values += part->size();
+  return values * sizeof(double);
+}
+
 std::vector<double> contract_weighted_x2c1e_hcore_derivative(
     const X2c1eState& state, std::span<const double> hcore_weights, bool delta_only) {
   const std::size_t nc = state.n_contr;
@@ -2404,15 +2420,26 @@ std::vector<AuxShellKet> build_aux_ket_table(const core::System& auxiliary,
   return out;
 }
 
+thread_local unsigned t_df_worker_threads = 0;
+
 unsigned df_worker_count(std::size_t work_items) {
-  unsigned hw = std::thread::hardware_concurrency();
-  if (hw == 0) hw = 4;
-  unsigned n = std::min<unsigned>(hw, 8U);
+  unsigned n = t_df_worker_threads;
+  if (n == 0) {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 4;
+    n = std::min<unsigned>(hw, 8U);
+  }
   if (work_items < n) n = static_cast<unsigned>(std::max<std::size_t>(1, work_items));
   return n;
 }
 
 }  // namespace
+
+unsigned set_df_worker_threads(unsigned threads) noexcept {
+  const unsigned previous = t_df_worker_threads;
+  t_df_worker_threads = threads;
+  return previous;
+}
 
 void build_df_integrals_fast(const core::System& orbital, const core::System& auxiliary,
                              std::span<double> metric_out, std::span<double> three_center_out) {
@@ -2706,12 +2733,14 @@ std::vector<double> contract_weighted_df_derivative_fast(
   for (std::size_t si = 0; si < orbital.shells.size(); ++si)
     for (std::size_t sj = si; sj < orbital.shells.size(); ++sj) pairs.emplace_back(si, sj);
 
+  // Fixed pair chunks summed in chunk order make the gradient independent of the worker count.
   const unsigned nthreads = df_worker_count(pairs.size());
-  std::vector<std::vector<double>> thread_grads(nthreads, std::vector<double>(ncoord, 0.0));
-  std::atomic<std::size_t> next_pair{0};
+  const std::size_t chunk_pairs = std::max<std::size_t>(16, (pairs.size() + 1023) / 1024);
+  const std::size_t nchunks = (pairs.size() + chunk_pairs - 1) / chunk_pairs;
+  std::vector<double> chunk_grads(checked_mul(nchunks, ncoord), 0.0);
+  std::atomic<std::size_t> next_chunk{0};
 
-  auto worker = [&](unsigned tid) {
-    auto& g_loc = thread_grads[tid];
+  auto worker = [&]() {
     std::vector<double> boys_buf;
     ScalarCoulomb coul;
     std::array<ScalarHermite, 3> hermite;
@@ -2721,10 +2750,18 @@ std::vector<double> contract_weighted_df_derivative_fast(
     std::vector<double> h_bra;
     std::array<std::vector<double>, 3> h_da;
 
+    double* g_loc = nullptr;
+    std::size_t pidx = 0;
+    std::size_t chunk_end = 0;
     while (true) {
-      const std::size_t pidx = next_pair.fetch_add(1, std::memory_order_relaxed);
-      if (pidx >= pairs.size()) break;
-      const auto [si, sj] = pairs[pidx];
+      if (pidx == chunk_end) {
+        const std::size_t chunk = next_chunk.fetch_add(1, std::memory_order_relaxed);
+        if (chunk >= nchunks) break;
+        g_loc = chunk_grads.data() + chunk * ncoord;
+        pidx = chunk * chunk_pairs;
+        chunk_end = std::min(pairs.size(), pidx + chunk_pairs);
+      }
+      const auto [si, sj] = pairs[pidx++];
       const auto& shell_i = orbital.shells[si];
       const auto& shell_j = orbital.shells[sj];
       const auto& proj_i = orb_projs[si];
@@ -2956,15 +2993,15 @@ std::vector<double> contract_weighted_df_derivative_fast(
   };
 
   if (nthreads <= 1) {
-    worker(0);
+    worker();
   } else {
     std::vector<std::thread> pool;
     pool.reserve(nthreads);
-    for (unsigned t = 0; t < nthreads; ++t) pool.emplace_back(worker, t);
+    for (unsigned t = 0; t < nthreads; ++t) pool.emplace_back(worker);
     for (auto& th : pool) th.join();
   }
-  for (unsigned t = 0; t < nthreads; ++t)
-    for (std::size_t c = 0; c < ncoord; ++c) grad[c] += thread_grads[t][c];
+  for (std::size_t chunk = 0; chunk < nchunks; ++chunk)
+    for (std::size_t c = 0; c < ncoord; ++c) grad[c] += chunk_grads[chunk * ncoord + c];
   return grad;
 }
 

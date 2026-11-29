@@ -126,6 +126,9 @@ std::shared_ptr<const X2c1eState> build_x2c1e_state(const core::System& system, 
 std::vector<double> contract_weighted_x2c1e_hcore_derivative(
     const X2c1eState& state, std::span<const double> hcore_weights, bool delta_only);
 
+/** Host bytes of the dense matrices retained by `state`. */
+std::size_t x2c1e_state_retained_bytes(const X2c1eState& state) noexcept;
+
 /** Evaluate full coordinate-major derivative matrices d(h_X2C_no_ecp)/dR or d(Delta h_SR)/dR.
  *
  * Output shape: (3 * natom) * n_contr * n_contr, coordinate-major.
@@ -137,6 +140,11 @@ std::vector<double> build_x2c1e_hcore_derivatives(const X2c1eState& state, bool 
  * an existing public-AO IntegralData when system.x2c1e_mode != None. */
 void apply_x2c1e_to_integrals(const core::System& system, IntegralData& integrals,
                               bool include_derivatives);
+
+/** Bound the workers of the fast CPU DF value and derivative paths called from this thread;
+ * 0 restores min(hardware threads, 8). Returns the previous bound. Both results are
+ * independent of the bound. */
+unsigned set_df_worker_threads(unsigned threads) noexcept;
 
 /** Fast multi-threaded scalar McMurchie-Davidson CPU DF values (s through h). */
 void build_df_integrals_fast(const core::System& orbital, const core::System& auxiliary,

@@ -132,6 +132,7 @@ class ExactIncrementalDirectJk {
   void note_post_scf_full_builds(std::uint64_t count) noexcept {
     if (diagnostic_.active) diagnostic_.post_scf_full_builds += count;
   }
+  bool active() const noexcept { return diagnostic_.active; }
 
  private:
   const PreparedFockPlan& plan_;
@@ -143,6 +144,16 @@ class ExactIncrementalDirectJk {
   Matrix anchor_beta_;
   DirectJkMatrices anchor_jk_;
 };
+
+Matrix extract_occupied_block(const Matrix& vectors, std::size_t n, std::size_t rank) {
+  Matrix block(n * rank);
+  for (std::size_t mu = 0; mu < n; ++mu) {
+    const double* src = vectors.data() + mu * n;
+    double* dst = block.data() + mu * rank;
+    std::copy_n(src, rank, dst);
+  }
+  return block;
+}
 
 FockMatrices assemble_host_fock(const PreparedFockPlan& plan, const Matrix& hcore,
                                 const DirectJkMatrices& jk) {
@@ -459,6 +470,8 @@ ScfResult run_rhf_host_plan(const core::System& system, const ScfOptions& option
     Matrix fock;
     Matrix residual;
     Matrix next_density;
+    Matrix next_occ;
+    bool next_have_occ{};
     double energy{};
     double state_rms{};
     double residual_rms{};
@@ -467,6 +480,14 @@ ScfResult run_rhf_host_plan(const core::System& system, const ScfOptions& option
     const Matrix* current_density{};
   };
 
+  const bool track_occupied_exchange = plan.cuda_fitted_source() != nullptr;
+  Matrix current_occ;
+  bool current_have_occ = false;
+  if (track_occupied_exchange && initial_density == nullptr && orbitals.vectors.size() == n * n) {
+    current_occ = extract_occupied_block(orbitals.vectors, n, occupied);
+    current_have_occ = true;
+  }
+
   const ::generativeqc::solver::SelfConsistentPolicy policy{
       options.max_iterations, options.energy_tolerance, options.density_tolerance,
       options.density_tolerance, require_residual};
@@ -474,8 +495,11 @@ ScfResult run_rhf_host_plan(const core::System& system, const ScfOptions& option
       std::move(density), policy,
       [&](const Matrix& current_density, unsigned) {
         ++result.fock_builds;
-        Matrix fock =
-            assemble_host_fock(plan, ints.hcore, incremental_jk.build(current_density)).alpha;
+        const DirectJkMatrices jk =
+            (!incremental_jk.active() && current_have_occ)
+                ? plan.build_occupied(current_density, current_occ, occupied)
+                : incremental_jk.build(current_density);
+        Matrix fock = assemble_host_fock(plan, ints.hcore, jk).alpha;
         const runtime::CpuRetainedCapacity anchor_capacity(incremental_jk.numeric_capacity());
         const double energy =
             evaluate_energy(current_density, ints.hcore, fock) + ints.nuclear_repulsion;
@@ -507,22 +531,30 @@ ScfResult run_rhf_host_plan(const core::System& system, const ScfOptions& option
           const double metric_rms = congruence_rms(delta, overlap_orthogonalizer(), n);
           if (metric_rms < options.density_tolerance) state_rms = metric_rms;
         }
-        Matrix next_density =
-            (options.density_damping > 0.0 && options.density_damping < 1.0 &&
-             state_rms >= options.density_tolerance)
-                ? blend_density(current_density, diag_density, options.density_damping)
-                : std::move(diag_density);
+        const bool damp = options.density_damping > 0.0 && options.density_damping < 1.0 &&
+                          state_rms >= options.density_tolerance;
+        Matrix next_density = damp ? blend_density(current_density, diag_density, options.density_damping)
+                                   : std::move(diag_density);
+        Matrix next_occ;
+        const bool next_have_occ =
+            track_occupied_exchange && !damp && !options.hooks && orbitals.vectors.size() == n * n;
+        if (next_have_occ) next_occ = extract_occupied_block(orbitals.vectors, n, occupied);
         sample_scf_buffers(plan, diis, orthogonalizer, current_density, fock, residual,
                            effective_fock, orbitals.values, orbitals.vectors, next_density,
                            density_metric_basis);
         const double physical_residual_rms = require_residual ? residual_rms(residual) : 0.0;
         return RhfEvaluation{std::move(fock), std::move(residual), std::move(next_density),
+                             std::move(next_occ), next_have_occ,
                              energy, state_rms, physical_residual_rms, ao_rms, &current_density};
       },
       [&](const Matrix& current_density, RhfEvaluation evaluation,
           const ::generativeqc::solver::SelfConsistentProgress& progress) {
         Matrix next_density = std::move(evaluation.next_density);
+        current_occ = std::move(evaluation.next_occ);
+        current_have_occ = evaluation.next_have_occ;
         if (options.hooks) {
+          current_occ.clear();
+          current_have_occ = false;
           next_density = safeguarded_update(
               options, generation, progress.iteration, ints.overlap, current_density,
               evaluation.fock, evaluation.residual, std::move(next_density),
@@ -624,12 +656,18 @@ ScfResult run_uhf_host_plan(const core::System& system, const ScfOptions& option
   struct UhfState {
     Matrix alpha;
     Matrix beta;
+    Matrix alpha_occ;
+    Matrix beta_occ;
+    bool have_occ{};
   };
   struct UhfEvaluation {
     Matrix physical_fock;
     Matrix physical_residual;
     Matrix next_alpha;
     Matrix next_beta;
+    Matrix next_alpha_occ;
+    Matrix next_beta_occ;
+    bool next_have_occ{};
     double energy{};
     double state_rms{};
     double residual_rms{};
@@ -637,13 +675,30 @@ ScfResult run_uhf_host_plan(const core::System& system, const ScfOptions& option
     Matrix density;
   };
 
+  const bool track_occupied_exchange = plan.cuda_fitted_source() != nullptr;
+  Matrix init_alpha_occ, init_beta_occ;
+  bool init_have_occ = false;
+  if (track_occupied_exchange && initial_density == nullptr &&
+      alpha_orbitals.vectors.size() == n * n && beta_orbitals.vectors.size() == n * n) {
+    init_alpha_occ = extract_occupied_block(alpha_orbitals.vectors, n, alpha_occupied);
+    init_beta_occ = extract_occupied_block(beta_orbitals.vectors, n, beta_occupied);
+    init_have_occ = true;
+  }
+
   const ::generativeqc::solver::SelfConsistentPolicy policy{
       options.max_iterations, options.energy_tolerance, options.density_tolerance,
       options.density_tolerance, require_residual};
   auto outcome = ::generativeqc::solver::run_self_consistent(
-      UhfState{std::move(alpha_density), std::move(beta_density)}, policy,
+      UhfState{std::move(alpha_density), std::move(beta_density), std::move(init_alpha_occ),
+               std::move(init_beta_occ), init_have_occ},
+      policy,
       [&](const UhfState& state, unsigned) {
-        auto fock = assemble_host_fock(plan, ints.hcore, incremental_jk.build(state.alpha, state.beta));
+        const DirectJkMatrices jk =
+            (!incremental_jk.active() && state.have_occ)
+                ? plan.build_occupied(state.alpha, state.alpha_occ, alpha_occupied, state.beta,
+                                      state.beta_occ, beta_occupied)
+                : incremental_jk.build(state.alpha, state.beta);
+        auto fock = assemble_host_fock(plan, ints.hcore, jk);
         const runtime::CpuRetainedCapacity anchor_capacity(incremental_jk.numeric_capacity());
         auto alpha_fock = std::move(fock.alpha);
         auto beta_fock = std::move(fock.beta);
@@ -699,6 +754,14 @@ ScfResult run_uhf_host_plan(const core::System& system, const ScfOptions& option
         Matrix next_beta =
             damp ? blend_density(state.beta, diag_beta, options.density_damping)
                  : std::move(diag_beta);
+        Matrix next_alpha_occ, next_beta_occ;
+        const bool next_have_occ = track_occupied_exchange && !damp && !options.hooks &&
+                                   alpha_orbitals.vectors.size() == n * n &&
+                                   beta_orbitals.vectors.size() == n * n;
+        if (next_have_occ) {
+          next_alpha_occ = extract_occupied_block(alpha_orbitals.vectors, n, alpha_occupied);
+          next_beta_occ = extract_occupied_block(beta_orbitals.vectors, n, beta_occupied);
+        }
 
         sample_scf_buffers(plan, diis, orthogonalizer, state.alpha, state.beta, alpha_fock,
                            beta_fock, alpha_residual, beta_residual, physical_fock,
@@ -712,6 +775,9 @@ ScfResult run_uhf_host_plan(const core::System& system, const ScfOptions& option
                              std::move(physical_residual),
                              std::move(next_alpha),
                              std::move(next_beta),
+                             std::move(next_alpha_occ),
+                             std::move(next_beta_occ),
+                             next_have_occ,
                              energy,
                              state_rms,
                              physical_residual_rms,
@@ -722,7 +788,9 @@ ScfResult run_uhf_host_plan(const core::System& system, const ScfOptions& option
       [&](const UhfState& state, UhfEvaluation evaluation,
           const ::generativeqc::solver::SelfConsistentProgress& progress) {
         if (!options.hooks) {
-          return UhfState{std::move(evaluation.next_alpha), std::move(evaluation.next_beta)};
+          return UhfState{std::move(evaluation.next_alpha), std::move(evaluation.next_beta),
+                          std::move(evaluation.next_alpha_occ), std::move(evaluation.next_beta_occ),
+                          evaluation.next_have_occ};
         }
 
         const Matrix next = safeguarded_update(
@@ -741,7 +809,7 @@ ScfResult run_uhf_host_plan(const core::System& system, const ScfOptions& option
                               commutator_residual(fb, b, ints.overlap, n)));
             });
         auto [next_alpha, next_beta] = split_spin_matrices(next, n * n);
-        return UhfState{std::move(next_alpha), std::move(next_beta)};
+        return UhfState{std::move(next_alpha), std::move(next_beta), {}, {}, false};
       },
       [&](const ::generativeqc::solver::SelfConsistentProgress& progress, const UhfEvaluation&) {
         result.iterations = progress.iteration;
