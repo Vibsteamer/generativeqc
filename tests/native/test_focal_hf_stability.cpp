@@ -98,12 +98,10 @@ void check_hidden_unrestricted_mode(std::size_t n, SearchCase search) {
     require(std::sqrt(residual_squared) <= controls.residual_tolerance,
             "returned Ritz pair exceeds its residual tolerance");
   }
-  if (!rotated)
-    require(mode.complete_rotation_space == (search == SearchCase::Complete),
-            "incorrect rotation-space scope");
-  if (!rotated || mode.complete_rotation_space)
-    require(mode.ritz_converged && std::abs(mode.ritz_value - curvature) < 1e-8,
-            "the stability probe missed the independently known negative UHF mode");
+  require(mode.complete_rotation_space == (search == SearchCase::Complete),
+          "incorrect rotation-space scope");
+  require(mode.ritz_converged && std::abs(mode.ritz_value - curvature) < 1e-8,
+          "the stability probe missed the independently known negative UHF mode");
 
   std::cout << "UHF rotations=" << (n - 1)
             << " rotated_pair=" << rotated

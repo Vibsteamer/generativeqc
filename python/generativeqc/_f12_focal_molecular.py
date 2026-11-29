@@ -41,6 +41,7 @@ from ._f12_focal_integrals import (
     forward_integrals,
     forward_metrics_only,
     forward_single_ao_operator,
+    leading_orbital_tile,
     metric_whitener,
 )
 from ._f12_focal_one_electron import FocalOneElectron, one_electron_sources
@@ -63,27 +64,34 @@ from ._f12_frozen_core import (
 )
 from ._f12_triples_w_policy import TriplesWForceAdmission, admit_triples_w_forces
 from ._f12_ram_hygiene import (
+    admit_panel_phases,
     disclose_host_assisted_stage,
+    plan_panel_rows,
     record_ram_phase,
     release_host_memory,
     should_stream_panel,
     streamed_f12_increment,
+    streamed_pair_footprint,
+    streamed_panel_rows,
+    streamed_singles_footprint,
 )
 from .elements import checked_integer
 
 if TYPE_CHECKING:
     import ctypes
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from ._cuda_device import CudaDeviceIdentity
     from ._f12_cc_stationary import UCCSDF12Pullback
+    from ._f12_focal_integral_sink import AuxiliaryTile
     from ._f12_focal_tplus_sources import (
         FocalOccupiedTriples,
         FocalTPlusWeights,
         SpinOccupied,
     )
     from ._f12_focal_ucc_triples import TriplesTelemetry
+    from ._f12_ram_hygiene import AuxiliaryRowStream, PanelPhaseFootprint
     from ._f12_ucc_solver import (
         CudaCCTensorExecutor,
         NativeCCTensorExecutor,
@@ -94,6 +102,7 @@ if TYPE_CHECKING:
     )
     from ._uccsd_rhf_virtual_pairs import RHFDFLadderOptions
     from ._uccsd_uhf_virtual_ladder import UHFDFLadderOptions
+    from .basis import BasisSet
     from .experimental.f12_focal import FocalEvaluation, FocalRequest
 
 
@@ -215,6 +224,41 @@ class _Panel:
             slater_normalization=self.slater_normalization,
         )
 
+    def widest_fitting_rows(self) -> int:
+        """Spherical rows of the widest fitting shell, which bound the narrowest row tile."""
+        fitting = np.asarray(self.layout["angular"])[int(self.layout["orbital_shell_count"]) :]
+        return 2 * int(fitting.max()) + 1
+
+    def loads_whole_beyond(self, rows: AuxiliaryRowStream | None, tile_bytes: int | None) -> bool:
+        """Whether this streamed panel, larger than tile_bytes, has no row tiles to read it."""
+        if tile_bytes is None or rows is not None or not self.streaming:
+            return False
+        ext, q = map(int, self.layout["ao_sizes"])
+        return 8 * q * ext * ext > tile_bytes
+
+    def row_stream(
+        self,
+        sink: Callable[[str, AuxiliaryTile, np.ndarray], None],
+        max_bytes: int | None,
+    ) -> AuxiliaryRowStream | None:
+        """Auxiliary row tiles of at most max_bytes of a streamed panel.
+
+        None keeps whole-panel loads: without a limit, for in-memory panels, and
+        when one tile or no direct kernel covers the panel.
+        """
+        if max_bytes is None or not self.streaming or self.library is None:
+            return None
+        return streamed_panel_rows(
+            self.layout,
+            self.library,
+            host_reference=self.host_reference,
+            coulomb_only=self.coulomb_only,
+            budget_mib=self.budget_mib,
+            slater_normalization=self.slater_normalization,
+            sink=sink,
+            max_bytes=max_bytes,
+        )
+
     @staticmethod
     def stream_key(loader: Callable) -> tuple | None:
         """Identify all shell evaluator inputs; opaque loaders must be replayed."""
@@ -250,12 +294,30 @@ class _Panel:
             return cached
         self._obs_coulomb_cache = None
         del cached
-        full = self.load_ao("ao_coulomb")
-        large = full.nbytes >= (256 << 20)
-        block = full[:, :n, :n]
+        assert self.library is not None
+        tile = leading_orbital_tile(
+            self.layout, n, self.library, host_reference=self.host_reference
+        )
+        if tile is not None:
+            block = forward_single_ao_operator(
+                self.layout,
+                self.library,
+                "coulomb",
+                host_reference=self.host_reference,
+                coulomb_only=self.coulomb_only,
+                budget_mib=self.budget_mib,
+                slater_normalization=self.slater_normalization,
+                tile=tile,
+            )
+            large = False
+        else:
+            full = self.load_ao("ao_coulomb")
+            large = full.nbytes >= (256 << 20)
+            block = full[:, :n, :n]
+            del full
         # Bytes-backed storage prevents exposed OBS arrays from changing the cache.
         obs = np.frombuffer(block.tobytes(order="C"), dtype=block.dtype).reshape(block.shape)
-        del block, full
+        del block
         if large:
             release_host_memory()
         if key is not None:
@@ -327,6 +389,14 @@ class MolecularFocalProvider:
     uhf_df_ladder selects independent virtual operators on an unrestricted reference.
     Supply reference_seed to transport a converged determinant between geometries
     in internally evaluated molecular roles. A callable can select each basis seed.
+    Streamed [Q, AO, AO] fitting panels stay whole while the live host headroom
+    and the optional host_budget_mib ceiling hold them, and are otherwise read in
+    auxiliary row tiles sized to fit. host_budget_mib caps the resident host
+    memory of this process during the streamed pair and CABS singles phases of
+    the analytic forces. A ceiling that the narrowest tiles exceed raises
+    HostMemoryCapacityError, a MemoryError: low_order_energy_and_forces and
+    tplus_scaling_forces check before their reference and integral panels, and
+    every phase checks before its own work.
     """
 
     shell_library: Path = field(
@@ -346,6 +416,9 @@ class MolecularFocalProvider:
     qualified_tplus: Callable[[FocalRequest], bool] | None = None
     relative_cutoff: float = 1e-9
     budget_mib: int = 1536
+    # Optional ceiling on this process's resident host memory during the streamed
+    # pair and CABS singles phases; the live host headroom also shapes their tiles.
+    host_budget_mib: int | None = None
     preconvergence: str = "auto"
     triples_fp32_w: bool = False
     triples_w_schedule: str | None = field(default=None, kw_only=True)
@@ -376,6 +449,10 @@ class MolecularFocalProvider:
 
         _w_precision_code(self.triples_fp32_w, self.triples_w_schedule)
         slater_normalization_code(self.slater_normalization)
+        if self.host_budget_mib is not None:
+            checked_integer(
+                self.host_budget_mib, "host budget in MiB", low=1, high=(2**63 - 1) >> 20
+            )
         object.__setattr__(self, "_pair_source_cache", {})
         if (
             (self.triples_models is None and self.high_order is None)
@@ -578,6 +655,7 @@ class MolecularFocalProvider:
         response_library: Path | None = None,
         one_electron_library: Path | None = None,
         budget_mib: int = 1536,
+        host_budget_mib: int | None = None,
         relative_cutoff: float = 1e-9,
         preconvergence: str = "auto",
         triples_fp32_w: bool = False,
@@ -602,7 +680,9 @@ class MolecularFocalProvider:
         Omitted library paths select the CUDA F12 targets in this package.
         For one L20 per process set architecture="sm_89". cache_directory holds
         the compiled TensorIR artifacts. The main DF and canonical response
-        library uses the regular GenerativeQC CUDA library resolution.
+        library uses the regular GenerativeQC CUDA library resolution. Set
+        host_budget_mib to this process's share when several processes share one
+        host memory limit.
         """
         import ctypes
 
@@ -633,6 +713,7 @@ class MolecularFocalProvider:
             ),
             relative_cutoff=relative_cutoff,
             budget_mib=budget,
+            host_budget_mib=host_budget_mib,
             slater_normalization=slater_normalization,
             preconvergence=preconvergence,
             triples_fp32_w=triples_fp32_w,
@@ -730,22 +811,13 @@ class MolecularFocalProvider:
         """Validate locked Plan-A recipe and assemble additive valence + Delta-CV + Delta-SR E/F."""
         return assemble_production_focal_energy_and_forces(**kwargs)
 
-    def _cached_pair_sources(
-        self, request: FocalRequest, *, derivatives: bool, budget: int
-    ) -> tuple[FocalOneElectron, tuple[_Panel, _Panel, _Panel]]:
-        """Bounded 1-entry reuse of read-only 1e and 3-center pair panels on identical geometry+basis."""
+    def _pair_source_key(self, request: FocalRequest, budget: int) -> tuple:
         b = request.basis
-        req_norm = getattr(request, "slater_normalization", None)
-        if b.f12_fit is not None and req_norm is not None and req_norm != self.slater_normalization:
-            raise ValueError(
-                f"Request slater_normalization {req_norm!r} disagrees with "
-                f"provider.slater_normalization {self.slater_normalization!r}"
-            )
         geom_key = tuple(
             (a.atomic_number, tuple((v if v else 0.0).hex() for v in a.position))
             for a in request.atoms
         )
-        key = (
+        return (
             geom_key,
             request.surface_id,
             request.charge,
@@ -764,6 +836,19 @@ class MolecularFocalProvider:
             int(budget),
             int(self.budget_mib),
         )
+
+    def _cached_pair_sources(
+        self, request: FocalRequest, *, derivatives: bool, budget: int
+    ) -> tuple[FocalOneElectron, tuple[_Panel, _Panel, _Panel]]:
+        """Bounded 1-entry reuse of read-only 1e and 3-center pair panels on identical geometry+basis."""
+        b = request.basis
+        req_norm = getattr(request, "slater_normalization", None)
+        if b.f12_fit is not None and req_norm is not None and req_norm != self.slater_normalization:
+            raise ValueError(
+                f"Request slater_normalization {req_norm!r} disagrees with "
+                f"provider.slater_normalization {self.slater_normalization!r}"
+            )
+        key = self._pair_source_key(request, budget)
         entry = self._pair_source_cache.get("entry")
         if entry is not None and entry[0] == key:
             cached_deriv, cached_one, cached_panels = entry[1], entry[2], entry[3]
@@ -810,6 +895,91 @@ class MolecularFocalProvider:
         if dropped:
             release_host_memory()
 
+    def _streamed_footprints(
+        self, request: FocalRequest, occupied: Sequence[int] | None, *, singles: bool
+    ) -> dict[str, PanelPhaseFootprint]:
+        """Streamed phase footprints of the panels _pair_panels builds, from basis records alone."""
+        basis = request.basis
+        if basis.f12_fit is None or basis.cabs is None:
+            return {}
+        numbers = [atom.atomic_number for atom in request.atoms]
+
+        def angular(record: BasisSet) -> list[int]:
+            return [
+                shell.angular_momentum
+                for z in numbers
+                for shell in record.by_element[z].shells
+                for _ in shell.coefficients
+            ]
+
+        orbital = angular(basis.orbital)
+        combined = orbital + angular(basis.cabs)
+        obs, ext = (sum(2 * l + 1 for l in shells) for shells in (orbital, combined))
+        carts = [(l + 1) * (l + 2) // 2 for l in combined]
+        pair_carts = (sum(carts) ** 2 + sum(c * c for c in carts)) // 2
+
+        def panel(record: BasisSet, coulomb_only: bool) -> tuple[int, int, bool]:
+            fitting = angular(record)
+            q = sum(2 * l + 1 for l in fitting)
+            streams = should_stream_panel(
+                allow_streaming=True,
+                ordinary=False,
+                coulomb_only=coulomb_only,
+                n_ext=ext,
+                n_aux=q,
+                ao_cart_total=pair_carts * sum((l + 1) * (l + 2) // 2 for l in fitting),
+            )
+            return q, 2 * max(fitting) + 1, streams
+
+        f12 = panel(basis.f12_fit, False)
+        coincident = basis.f12_fit.identity == basis.jk_fit.identity
+        jk = f12 if coincident else panel(basis.jk_fit, True)
+        if occupied is None:
+            electrons = sum(
+                z - basis.orbital.by_element[z].ecp_core_electrons for z in numbers
+            ) - request.charge
+            unpaired = request.multiplicity - 1
+            occupied = (
+                ((electrons + unpaired) // 2, (electrons - unpaired) // 2)
+                if request.root_id == "uhf"
+                else (electrons // 2,)
+            )
+        footprints: dict[str, PanelPhaseFootprint] = {}
+        widths = [rows for _, rows, streams in (f12, jk) if streams]
+        if widths and (request.backend == "cuda" or not coincident):
+            footprints["pair"] = streamed_pair_footprint(
+                ext=ext,
+                q_f12=f12[0],
+                q_jk=jk[0],
+                obs=obs,
+                occupied=occupied,
+                widest_rows=max(widths),
+            )
+        if singles and jk[2]:
+            footprints["singles"] = streamed_singles_footprint(
+                ext=ext, q_jk=jk[0], obs=obs, occupied=occupied, widest_rows=jk[1]
+            )
+        return footprints
+
+    def _admit_host_budget(
+        self,
+        request: FocalRequest,
+        budget: int,
+        occupied: Sequence[int] | None,
+        *,
+        singles: bool,
+    ) -> None:
+        """Reject a host_budget_mib below the narrowest streamed phase before the work ahead."""
+        if self.host_budget_mib is None:
+            return
+        entry = self._pair_source_cache.get("entry")
+        if entry is None or entry[0] != self._pair_source_key(request, budget):
+            del entry
+            self._evict_pair_source_cache()
+        admit_panel_phases(
+            self._streamed_footprints(request, occupied, singles=singles), self.host_budget_mib
+        )
+
     def tplus_scaling_forces(
         self,
         request: FocalRequest,
@@ -821,17 +991,22 @@ class MolecularFocalProvider:
     ) -> np.ndarray:
         """Relax the MP2 and F12 orbital energy seeds supplied by a (T+) owner."""
         budget = _check_request(self, request)
-        one, panels = self._cached_pair_sources(request, derivatives=True, budget=budget)
-        record_ram_phase("after_cached_pair_sources")
-        forces = self._pair_components(
-            request,
-            reference,
-            one,
-            panels,
-            expected_cabs_rank=expected_cabs_rank,
-            mp2_weights=mp2_weights,
-            f12_weights=f12_weights,
-        )[3]
+        self._admit_host_budget(request, budget, reference.occupied, singles=False)
+        try:
+            one, panels = self._cached_pair_sources(request, derivatives=True, budget=budget)
+            record_ram_phase("after_cached_pair_sources")
+            forces = self._pair_components(
+                request,
+                reference,
+                one,
+                panels,
+                expected_cabs_rank=expected_cabs_rank,
+                mp2_weights=mp2_weights,
+                f12_weights=f12_weights,
+            )[3]
+        except MemoryError:
+            self._evict_pair_source_cache()
+            raise
         if any(p.streaming for p in panels):
             del one, panels
             self._evict_pair_source_cache()
@@ -1284,30 +1459,36 @@ class MolecularFocalProvider:
         from ._f12_focal_reference import df_reference as resolve_df_reference
 
         budget = _check_request(self, request)
-        reference = resolve_df_reference(
-            request,
-            forces=include_hf_cabs,
-            budget_mib=budget,
-            **self._seed_options(request),
-        )
-        reference = partition_focal_reference(request, reference, budget)
-        one, panels = self._cached_pair_sources(request, derivatives=True, budget=budget)
-        spin_mp2, increment, rank, correlation_forces = self._pair_components(
-            request, reference, one, panels, expected_cabs_rank=None
-        )
-        singles_energies = hf_cabs_forces = None
-        if include_hf_cabs:
-            import gc
-
-            gc.collect()
-            singles, hf_cabs_forces = self._singles_components(
-                replace(request, role="hf_cabs"),
-                reference,
-                one,
-                panels[0],
-                expected_cabs_rank=rank,
+        self._admit_host_budget(request, budget, None, singles=include_hf_cabs)
+        try:
+            reference = resolve_df_reference(
+                request,
+                forces=include_hf_cabs,
+                budget_mib=budget,
+                **self._seed_options(request),
             )
-            singles_energies = singles.spin_energies
+            reference = partition_focal_reference(request, reference, budget)
+            one, panels = self._cached_pair_sources(request, derivatives=True, budget=budget)
+            self._admit_host_budget(request, budget, reference.occupied, singles=include_hf_cabs)
+            spin_mp2, increment, rank, correlation_forces = self._pair_components(
+                request, reference, one, panels, expected_cabs_rank=None
+            )
+            singles_energies = hf_cabs_forces = None
+            if include_hf_cabs:
+                import gc
+
+                gc.collect()
+                singles, hf_cabs_forces = self._singles_components(
+                    replace(request, role="hf_cabs"),
+                    reference,
+                    one,
+                    panels[0],
+                    expected_cabs_rank=rank,
+                )
+                singles_energies = singles.spin_energies
+        except MemoryError:
+            self._evict_pair_source_cache()
+            raise
         energies = FocalLowOrderEnergy(
             reference, rank, singles_energies, spin_mp2, increment
         )
@@ -2138,7 +2319,37 @@ class MolecularFocalProvider:
                 requested_backend=request.backend,
                 detail="Ozaki-4 compensated host SciPy/NumPy full-rank CABS overlap cotangent",
             )
+        host_ref = request.backend == "cpu_reference"
+        jk_grad = np.zeros((len(request.atoms), 3), dtype=np.float64)
+
+        def _jk_tile_sink(ao_name: str, tile: AuxiliaryTile, bar_rows: np.ndarray) -> None:
+            jk_grad[:] += contract_single_channel(
+                jk.layout,
+                "ao",
+                _AO_NAME_TO_OP[ao_name],
+                bar_rows,
+                self.shell_library,
+                host_reference=host_ref,
+                budget_mib=self.budget_mib,
+                slater_normalization=self.slater_normalization,
+                tile=tile,
+            )
+
         if jk.streaming:
+            ext, q_jk = map(int, jk.layout["ao_sizes"])
+            footprint = streamed_singles_footprint(
+                ext=ext,
+                q_jk=q_jk,
+                obs=one.obs_ao_count,
+                occupied=ref.occupied,
+                widest_rows=jk.widest_fitting_rows(),
+            )
+            tile_bytes = plan_panel_rows("singles", footprint, host_budget_mib=self.host_budget_mib)
+            jk_rows = jk.row_stream(_jk_tile_sink, tile_bytes)
+            if jk.loads_whole_beyond(jk_rows, tile_bytes):
+                plan_panel_rows(
+                    "singles", replace(footprint, min_tile=None), host_budget_mib=self.host_budget_mib
+                )
             obs_jk = jk.obs_coulomb(one.obs_ao_count)
             singles = reference_cabs_singles(
                 request,
@@ -2147,6 +2358,7 @@ class MolecularFocalProvider:
                 complement=projector.frame,
                 three_center=None,
                 three_center_loader=lambda: jk.load_ao("ao_coulomb"),
+                three_center_rows=jk_rows,
                 obs_three_center=obs_jk,
                 metric=jk.data["metric"],
                 whitener=jk.whitener,
@@ -2156,7 +2368,7 @@ class MolecularFocalProvider:
                 relative_cutoff=self.relative_cutoff,
                 budget_mib=self.budget_mib,
             )
-            del obs_jk
+            del obs_jk, jk_rows
             jk._obs_coulomb_cache = None
         else:
             singles = reference_cabs_singles(
@@ -2176,12 +2388,24 @@ class MolecularFocalProvider:
         w = singles.weights
         assert ref.forces is not None and w is not None
         assert one.d_overlap is not None and one.d_hcore is not None
-        grad = self._gradient(
-            request,
-            jk,
-            {"metric": w["metric"], "ao_coulomb": w["three_center"]},
-            coulomb_only=True,
-        )
+        if "three_center" in w:
+            grad = self._gradient(
+                request,
+                jk,
+                {"metric": w["metric"], "ao_coulomb": w["three_center"]},
+                coulomb_only=True,
+            )
+        else:
+            grad = jk_grad + contract_single_channel(
+                jk.layout,
+                "metric",
+                "coulomb",
+                w["metric"],
+                self.shell_library,
+                host_reference=host_ref,
+                budget_mib=self.budget_mib,
+                slater_normalization=self.slater_normalization,
+            )
         grad += one.nuclear_gradient(
             w["overlap"], w["hcore"], run=self.run, shell_library=self.shell_library
         )
@@ -2263,10 +2487,6 @@ class MolecularFocalProvider:
         record_ram_phase("after_ordinary_mp2")
         host_ref = request.backend == "cpu_reference"
         if f12.streaming:
-            # Pre-cache compact [Q_jk, obs, obs] slice before any [Q, ext, ext] AO cotangent
-            # is live so relaxed_f12_source_weights never reloads the full [Q_jk, ext, ext] panel.
-            if jk.streaming:
-                jk.obs_coulomb(n)
             # Stream each F12 [Q, ext, ext] AO cotangent directly into its [natoms, 3]
             # nuclear gradient and immediately free it (eliminates 5-panel + 5-bar host OOM).
             streamed_grad = np.zeros((len(request.atoms), 3), dtype=np.float64)
@@ -2293,10 +2513,73 @@ class MolecularFocalProvider:
                 )
                 release_host_memory()
 
+            def _f12_tile_sink(ao_name: str, tile: AuxiliaryTile, bar_rows: np.ndarray) -> None:
+                if ao_name == "ao_coulomb" and add_mp2_in_f12_sink:
+                    bar_rows[:, :n, :n] += mp_weights["ao_coulomb"][tile.rows]
+                    if tile is f12_rows.tiles[-1]:
+                        del mp_weights["ao_coulomb"]
+                streamed_grad[:] += contract_single_channel(
+                    f12.layout,
+                    "ao",
+                    _AO_NAME_TO_OP[ao_name],
+                    bar_rows,
+                    self.shell_library,
+                    host_reference=host_ref,
+                    budget_mib=self.budget_mib,
+                    slater_normalization=self.slater_normalization,
+                    tile=tile,
+                )
+
+            add_mp2_in_jk_sink = mp2 is jk
+
+            def _jk_tile_sink(ao_name: str, tile: AuxiliaryTile, bar_rows: np.ndarray) -> None:
+                if add_mp2_in_jk_sink:
+                    bar_rows[:, :n, :n] += mp_weights["ao_coulomb"][tile.rows]
+                    if tile is jk_rows.tiles[-1]:
+                        del mp_weights["ao_coulomb"]
+                streamed_grad[:] += contract_single_channel(
+                    jk.layout,
+                    "ao",
+                    _AO_NAME_TO_OP[ao_name],
+                    bar_rows,
+                    self.shell_library,
+                    host_reference=host_ref,
+                    budget_mib=self.budget_mib,
+                    slater_normalization=self.slater_normalization,
+                    tile=tile,
+                )
+
             increment_fn = streamed_f12_increment if jk is not f12 else reference_f12_increment
+            streamed = increment_fn is streamed_f12_increment
+            tile_bytes = footprint = None
+            if streamed and (f12.streaming or jk.streaming):
+                ext, q_f12 = map(int, f12.layout["ao_sizes"])
+                footprint = streamed_pair_footprint(
+                    ext=ext,
+                    q_f12=q_f12,
+                    q_jk=int(jk.layout["ao_sizes"][1]),
+                    obs=n,
+                    occupied=ref.occupied,
+                    widest_rows=max(p.widest_fitting_rows() for p in (f12, jk) if p.streaming),
+                )
+                tile_bytes = plan_panel_rows("pair", footprint, host_budget_mib=self.host_budget_mib)
+            f12_rows = f12.row_stream(_f12_tile_sink, tile_bytes)
+            jk_rows = jk.row_stream(_jk_tile_sink, tile_bytes)
+            if footprint is not None and (
+                f12.loads_whole_beyond(f12_rows, tile_bytes)
+                or jk.loads_whole_beyond(jk_rows, tile_bytes)
+            ):
+                plan_panel_rows(
+                    "pair", replace(footprint, min_tile=None), host_budget_mib=self.host_budget_mib
+                )
+            if jk.streaming:
+                # Pre-cache compact [Q_jk, obs, obs] slice before any [Q, ext, ext] AO cotangent
+                # is live so relaxed_f12_source_weights never reloads the full [Q_jk, ext, ext]
+                # panel. JK row tiles form the fitted density from it before their one pass.
+                jk.obs_coulomb(n)
             stream_extra = (
-                {"shell_library": self.shell_library}
-                if increment_fn is streamed_f12_increment
+                {"shell_library": self.shell_library, "f12_rows": f12_rows, "jk_rows": jk_rows}
+                if streamed
                 else {}
             )
             explicit = increment_fn(
@@ -2312,12 +2595,12 @@ class MolecularFocalProvider:
                 library=self.response_library,
                 canonical_library=self.canonical_library,
                 occupied_weights=f12_weights,
-                ao_bar_sink=_f12_ao_sink,
+                ao_bar_sink=_f12_ao_sink if f12_rows is None else None,
                 extra_obs_fock_seeds=extra_obs_fock_seeds,
                 extra_obs_cbar=extra_obs_cbar,
                 **stream_extra,
             )
-            del extra_obs_fock_seeds, extra_obs_cbar
+            del extra_obs_fock_seeds, extra_obs_cbar, f12_rows, jk_rows
             record_ram_phase("after_f12_increment")
             energy, cabs_rank = explicit.energy, explicit.cabs_rank
             one_e_weights = explicit.one_electron_weights
@@ -2325,7 +2608,8 @@ class MolecularFocalProvider:
             del explicit
             if mp2 is jk:
                 wk["metric"] += mp_weights.pop("metric")
-                wk["ao_coulomb"][:, :n, :n] += mp_weights.pop("ao_coulomb")
+                if "ao_coulomb" in wk:
+                    wk["ao_coulomb"][:, :n, :n] += mp_weights.pop("ao_coulomb")
             elif mp2 is f12:
                 wf["metric"] += mp_weights.pop("metric")
             mp_weights.clear()
@@ -2342,7 +2626,19 @@ class MolecularFocalProvider:
                     slater_normalization=self.slater_normalization,
                 )
             del wf
-            grad += self._gradient(request, jk, wk, coulomb_only=True)
+            if "ao_coulomb" in wk:
+                grad += self._gradient(request, jk, wk, coulomb_only=True)
+            else:
+                grad += contract_single_channel(
+                    jk.layout,
+                    "metric",
+                    "coulomb",
+                    wk["metric"],
+                    self.shell_library,
+                    host_reference=host_ref,
+                    budget_mib=self.budget_mib,
+                    slater_normalization=self.slater_normalization,
+                )
             del wk
             release_host_memory()
             record_ram_phase("after_jk_grad")

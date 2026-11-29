@@ -18,20 +18,26 @@ from ._f12_focal_integral_kernel import (
     spherical_layout_descriptor,
 )
 from ._f12_focal_integral_sink import (
+    AuxiliaryTile,
     ShellProjection,
+    auxiliary_tiles,
     contract_live_weights,
     contract_single_channel,
+    leading_orbital_tile,
 )
 from ._f12_focal_metric import metric_whitener
 from ._f12_focal_shells import focal_shell_layout
 
 __all__ = [
+    "AuxiliaryTile",
+    "auxiliary_tiles",
     "contract_live_weights",
     "contract_single_channel",
     "focal_shell_layout",
     "forward_integrals",
     "forward_metrics_only",
     "forward_single_ao_operator",
+    "leading_orbital_tile",
     "metric_whitener",
 ]
 
@@ -419,8 +425,12 @@ def forward_single_ao_operator(
     coulomb_only: bool = False,
     budget_mib: int = 512,
     slater_normalization: str = DEFAULT_SLATER_FIT_NORMALIZATION,
+    tile: AuxiliaryTile | None = None,
 ) -> np.ndarray:
-    """Build exactly ONE [Q, ext, ext] spherical AO operator tensor and immediately release scratch."""
+    """Build exactly ONE [Q, ext, ext] spherical AO operator tensor and immediately release scratch.
+
+    With an auxiliary tile, build only the tile's rows [tile.rows, ext, ext].
+    """
     if not 0 < budget_mib <= (2**64 - 1) >> 20:
         raise ValueError("invalid forward device-memory budget")
     if op not in _OPCODES:
@@ -431,6 +441,21 @@ def forward_single_ao_operator(
     kind = "coulomb" if op == "coulomb" else "geminal"
     label = "ao_" + op
     sph_fn = bind_spherical_forward(library, kind, host_reference)
+    if tile is not None:
+        if sph_fn is None:
+            raise ValueError("auxiliary tiles require the direct spherical forward kernel")
+        values, _, _ = _call_spherical_forward(
+            {**common, **tile.shell_tables(common)},
+            tile.descriptor,
+            sph_fn,
+            "ao",
+            _OPCODES[op],
+            beta,
+            norm_code,
+            budget,
+            label,
+        )
+        return values
     desc = spherical_layout_descriptor(common, "ao") if sph_fn is not None else None
     if sph_fn is not None and desc is not None:
         values, _, _ = _call_spherical_forward(

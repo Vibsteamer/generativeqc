@@ -6,10 +6,16 @@ import ctypes as ct
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ._f12_shell_binding import resolve_shell_binding
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from ._f12_focal_integral_sink import AuxiliaryTile
 
 _D_PTR = ct.POINTER(ct.c_double)
 _NULL_D = ct.cast(0, _D_PTR)
@@ -444,6 +450,239 @@ class ExtFockNative:
             _dptr(bar_occ_b_acc if ob > 0 else None),
         )
         _check_ext_fock_rc(rc, "gqc_f12_ext_fock_half_rev")
+
+
+@dataclass(frozen=True)
+class ExtFockFactors:
+    """Occupied half transforms R, fitted factors D, exchange K, fitted density rho and J."""
+
+    R_a: np.ndarray | None
+    R_b: np.ndarray | None
+    D_a: np.ndarray | None
+    D_b: np.ndarray | None
+    K_a: np.ndarray
+    K_b: np.ndarray
+    rho: np.ndarray
+    j: np.ndarray
+
+
+def obs_fitted_density(
+    native: ExtFockNative,
+    whitener: np.ndarray,
+    obs_block: np.ndarray,
+    occ_a: np.ndarray | None,
+    occ_b: np.ndarray | None,
+    *,
+    same_occ_frame: bool,
+) -> np.ndarray:
+    """Fitted density rho of the occupied frames from the OBS rows [Q, obs, obs] of a raw panel.
+
+    The frames must vanish on every AO after the first obs, so these rows determine
+    rho; fwd forms it from their half transforms exactly as from the whole panel's.
+    With same_occ_frame, occ_a also serves beta and occ_b is ignored.
+    """
+    q = len(whitener)
+    if not isinstance(obs_block, np.ndarray) or obs_block.ndim != 3:
+        raise ValueError("obs_block must be a 3D float64 ndarray of shape (q, obs, obs)")
+    obs = obs_block.shape[1]
+    if obs_block.shape != (q, obs, obs):
+        raise ValueError(f"obs_block must have shape {(q, obs, obs)}, got {obs_block.shape}")
+    leading: list[np.ndarray | None] = []
+    for occ in (occ_a, occ_a if same_occ_frame else occ_b):
+        if occ is not None and (occ.ndim != 2 or len(occ) < obs or np.any(occ[obs:])):
+            raise ValueError("occupied frames must vanish beyond the OBS AOs")
+        leading.append(None if occ is None else np.ascontiguousarray(occ[:obs], dtype=np.float64))
+    lead_a, lead_b = leading
+    if lead_a is None and lead_b is None:
+        return np.zeros(q, dtype=np.float64)
+    R_a = None if lead_a is None else native.half_fwd(obs_block, lead_a)
+    R_b = None if lead_b is None or same_occ_frame else native.half_fwd(obs_block, lead_b)
+    empty = np.empty((obs, 0), dtype=np.float64)
+    *_, rho = native.fwd(
+        whitener,
+        empty if lead_a is None else lead_a,
+        empty if lead_b is None else lead_b,
+        R_a,
+        R_b,
+        same_occ_frame=same_occ_frame,
+    )
+    return rho
+
+
+def tiled_ext_fock_forward(
+    native: ExtFockNative,
+    tiles: Sequence[AuxiliaryTile],
+    load: Callable[[AuxiliaryTile], np.ndarray],
+    whitener: np.ndarray,
+    n: int,
+    occ_a: np.ndarray | None,
+    occ_b: np.ndarray | None,
+    *,
+    same_occ_frame: bool,
+    inspect: Callable[[AuxiliaryTile, np.ndarray], None] | None = None,
+    obs_block: np.ndarray | None = None,
+) -> ExtFockFactors:
+    """Extended DF Fock factors from whole-shell auxiliary row tiles of a raw [Q, n, n] panel.
+
+    load(tile) returns the raw rows of one tile; tiles cover the rows in order. Each
+    pass hands every raw tile to inspect first. With obs_block, the raw [Q, obs, obs]
+    OBS rows, the fitted density comes from it first, so one pass forms the occupied
+    half transforms and J; the density of the whole panel must then agree with it.
+    Otherwise J needs the fitted density of every row and a second pass reloads the
+    tiles. With same_occ_frame, occ_a also serves beta and occ_b is ignored.
+    """
+    q = _check_c_int(len(whitener), "q", low=1)
+    oa = 0 if occ_a is None else occ_a.shape[1]
+    ob = 0 if occ_b is None else occ_b.shape[1]
+    if same_occ_frame and (oa == 0 or occ_b is None or ob != oa):
+        raise ValueError("same_occ_frame requires two equal nonempty occupied frames")
+    R_a = np.empty((q, oa, n), dtype=np.float64) if oa else None
+    R_b = np.empty((q, ob, n), dtype=np.float64) if ob and not same_occ_frame else None
+    j = np.zeros((n, n), dtype=np.float64)
+    rho = None
+    if obs_block is not None and (oa or ob):
+        rho = obs_fitted_density(
+            native,
+            whitener,
+            obs_block,
+            occ_a if oa else None,
+            occ_b if ob else None,
+            same_occ_frame=same_occ_frame,
+        )
+    for tile in tiles:
+        raw = load(tile)
+        if inspect is not None:
+            inspect(tile, raw)
+        if R_a is not None:
+            R_a[tile.rows] = native.half_fwd(raw, occ_a)
+        if R_b is not None:
+            R_b[tile.rows] = native.half_fwd(raw, occ_b)
+        if rho is not None:
+            native.j_fwd(raw, rho[tile.rows], j)
+        del raw
+    if not oa and not ob:
+        zeros = np.zeros((n, n), dtype=np.float64)
+        return ExtFockFactors(None, None, None, None, zeros, zeros.copy(), np.zeros(q), j)
+    if same_occ_frame:
+        R_b = R_a
+    empty = np.empty((n, 0), dtype=np.float64)
+    D_a, D_b, K_a, K_b, panel_rho = native.fwd(
+        whitener,
+        occ_a if oa else empty,
+        occ_b if ob else empty,
+        R_a,
+        R_b,
+        same_occ_frame=same_occ_frame,
+    )
+    if rho is None:
+        rho = panel_rho
+        for tile in tiles:
+            raw = load(tile)
+            native.j_fwd(raw, rho[tile.rows], j)
+            del raw
+    elif not np.allclose(
+        panel_rho, rho, rtol=0, atol=1e-12 * max(1.0, float(np.max(np.abs(rho))))
+    ):
+        raise ArithmeticError("obs_block does not give the fitted density of the raw panel")
+    return ExtFockFactors(R_a, R_b, D_a, D_b, K_a, K_b, rho, j)
+
+
+def tiled_ext_fock_reverse(
+    native: ExtFockNative,
+    tiles: Sequence[AuxiliaryTile],
+    load: Callable[[AuxiliaryTile], np.ndarray],
+    whitener: np.ndarray,
+    occ_a: np.ndarray | None,
+    occ_b: np.ndarray | None,
+    R_a: np.ndarray | None,
+    R_b: np.ndarray | None,
+    D_a: np.ndarray | None,
+    D_b: np.ndarray | None,
+    bar_g: np.ndarray,
+    k_seed_a: np.ndarray | None,
+    k_seed_b: np.ndarray | None,
+    bar_occ_a: np.ndarray | None,
+    bar_occ_b: np.ndarray | None,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray]:
+    """Pull J and K cotangents back with one pass over fresh, writable raw row tiles.
+
+    Matches rev followed by half_rev over the whole panel: returns rev's bar_R and
+    metric cotangent and adds both occupied cotangents to bar_occ_a and bar_occ_b.
+    A spin without an occupied frame is skipped.
+    """
+    q = len(whitener)
+    n = bar_g.shape[0]
+    frames = (occ_a, occ_b)
+    accs = (bar_occ_a, bar_occ_b)
+    for occ, seed, acc in zip(frames, (k_seed_a, k_seed_b), accs, strict=True):
+        if occ is not None and (seed is None or acc is None):
+            raise ValueError("every occupied frame needs its K seed and occupied cotangent")
+    factor_args = (R_a, R_b, D_a, D_b)
+
+    def scratch() -> list[np.ndarray | None]:
+        return [None if occ is None else np.zeros(occ.shape) for occ in frames]
+
+    # rev is linear in (k_seed, bar_rho), and its bar_rho share of bar_R is
+    # (M bar_rho) x occ^T with M = W^T W. Raw rows are symmetric and D = M R, so
+    # half_rev of that share equals the explicit occupied term rev adds for
+    # bar_rho. The raw pass therefore needs only the K share of bar_R, known
+    # before bar_rho, and the explicit term counts twice.
+    k_bar_a, k_bar_b, _ = native.rev(
+        whitener, n, occ_a, occ_b, *factor_args, np.zeros(q), k_seed_a, k_seed_b, *scratch()
+    )
+    bar_rho = np.empty(q, dtype=np.float64)
+    for tile in tiles:
+        raw = load(tile)
+        bar_rho[tile.rows] = native.j_rev(raw, bar_g)
+        native.half_rev(
+            raw,
+            occ_a,
+            occ_b,
+            None if k_bar_a is None else k_bar_a[tile.rows],
+            None if k_bar_b is None else k_bar_b[tile.rows],
+            raw,
+            bar_occ_a,
+            bar_occ_b,
+        )
+        del raw
+    del k_bar_a, k_bar_b
+    explicit = scratch()
+    bar_R_a, bar_R_b, metric_bar = native.rev(
+        whitener, n, occ_a, occ_b, *factor_args, bar_rho, k_seed_a, k_seed_b, *explicit
+    )
+    for acc, term in zip(accs, explicit, strict=True):
+        if term is not None:
+            assert acc is not None
+            acc[...] += 2.0 * term
+    return bar_R_a, bar_R_b, metric_bar
+
+
+def ext_fock_raw_bar_rows(
+    native: ExtFockNative,
+    rows: slice,
+    n: int,
+    occ_a: np.ndarray | None,
+    occ_b: np.ndarray | None,
+    bar_R_a: np.ndarray | None,
+    bar_R_b: np.ndarray | None,
+    rho: np.ndarray,
+    bar_g: np.ndarray,
+) -> np.ndarray:
+    """Rows of the raw-panel cotangent rho bar_g + sum_s bar_R_s^T occ_s^T, without raw rows."""
+    out = np.zeros((rows.stop - rows.start, n, n), dtype=np.float64)
+    native.half_rev(
+        out,
+        occ_a,
+        occ_b,
+        None if bar_R_a is None else bar_R_a[rows],
+        None if bar_R_b is None else bar_R_b[rows],
+        out,
+        None if occ_a is None else np.zeros(occ_a.shape),
+        None if occ_b is None else np.zeros(occ_b.shape),
+        rho_tile=rho[rows],
+        bar_g=bar_g,
+    )
+    return out
 
 
 def bind_ext_fock_native(

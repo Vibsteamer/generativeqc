@@ -84,9 +84,12 @@ struct Refinement {
 
 struct StabilityControls {
   unsigned max_iterations{80};
-  unsigned max_subspace{60};
+  unsigned max_subspace{96};
+  unsigned complete_space_limit{60};
   unsigned roots{3};
   unsigned unit_guesses{6};
+  unsigned dense_guesses{4};
+  unsigned complement_probe_iterations{8};
   double residual_tolerance{1e-5};
 };
 
@@ -511,12 +514,15 @@ inline Refinement refine(const Problem& pb, State state, const Controls& c = {})
 
 namespace detail {
 
-/** Orthonormalize t against the basis; append it unless it is dependent. */
-inline bool extend_basis(std::vector<Vector>& basis, Vector t) {
+/** Orthonormalize t against excluded directions and basis; append unless dependent. */
+inline bool extend_basis_excluding(const std::vector<Vector>& excluded, std::vector<Vector>& basis,
+                                   Vector t) {
   const double initial = norm(t);
   if (!(initial > 0.0)) return false;
-  for (int pass = 0; pass < 2; ++pass)
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const auto& q : excluded) axpy(-dot(q, t), q, t);
     for (const auto& b : basis) axpy(-dot(b, t), b, t);
+  }
   const double length = norm(t);
   if (!(length > 1e-8 * initial)) return false;
   for (auto& v : t) v /= length;
@@ -524,11 +530,42 @@ inline bool extend_basis(std::vector<Vector>& basis, Vector t) {
   return true;
 }
 
+/** Orthonormalize t against the basis; append it unless it is dependent. */
+inline bool extend_basis(std::vector<Vector>& basis, Vector t) {
+  static const std::vector<Vector> none;
+  return extend_basis_excluding(none, basis, std::move(t));
+}
+
+/** Deterministic inverse-diagonal-weighted multi-sign dense trial vector. */
+inline Vector dense_trial_vector(std::size_t m, std::size_t candidates, const Vector& diagonal,
+                                 unsigned seed) {
+  Vector dense(m, 0.0);
+  std::minstd_rand weights(seed);
+  constexpr auto weight_range =
+      static_cast<double>(std::minstd_rand::max() - std::minstd_rand::min());
+  for (std::size_t i = 0; i < candidates; ++i) {
+    const auto raw = weights();
+    const double amplitude = 0.5 + (raw - weights.min()) / weight_range;
+    double sign = 1.0;
+    if (seed == 2u) {
+      sign = (i & std::size_t{1}) ? -1.0 : 1.0;
+    } else if (seed == 3u) {
+      sign = ((i >> 1) & std::size_t{1}) ? -1.0 : 1.0;
+    } else if (seed >= 4u) {
+      sign = (raw & 1u) ? -1.0 : 1.0;
+    }
+    dense[i] = sign * amplitude / std::max(diagonal[i], 0.05);
+    if (candidates != m) dense[candidates + i] = dense[i];
+  }
+  return dense;
+}
+
 }  // namespace detail
 
 /** Search for the lowest real internal orbital curvature. A full coordinate
- * basis covers spaces fitting the subspace bound. For larger spaces block
- * Davidson returns Ritz values in the explored space. */
+ * basis covers spaces fitting the complete-space bound. For larger spaces block
+ * Davidson seeds multi-sign dense probes alongside low-diagonal coordinates and
+ * confirms positive Ritz convergence in an unexplored orthogonal complement. */
 inline LowestMode lowest_hessian_mode(const Problem& pb, const State& st,
                                       const StabilityControls& c = {}) {
   LowestMode out;
@@ -543,37 +580,46 @@ inline LowestMode lowest_hessian_mode(const Problem& pb, const State& st,
   // Restricted guesses pair each alpha rotation with its beta image, so the
   // subspace never acquires a triplet (RHF -> UHF) component.
   const auto candidates = detail::computed_spins(pb) == 1 ? detail::block(pb, 0) : m;
-  out.complete_rotation_space = candidates <= c.max_subspace;
+  const auto subspace_bound = std::max<std::size_t>(1, c.max_subspace);
+  const auto complete_bound = std::min<std::size_t>(c.complete_space_limit, subspace_bound);
+  out.complete_rotation_space = candidates <= complete_bound;
   const auto requested_roots = std::max(1u, c.roots);
+  // A common spatial rotation moves both spin determinants through the same
+  // angle. The resulting RHF curvature is twice the normalized spin-pair
+  // curvature that is returned for UHF coordinates.
+  const double physical_scale = pb.restricted ? 4.0 : 2.0;
   std::vector<std::size_t> order(candidates);
   std::iota(order.begin(), order.end(), std::size_t{0});
-  auto units = candidates;
+  std::size_t units = candidates;
+  unsigned dense_count = 0;
   if (!out.complete_rotation_space) {
-    Vector dense(m);
-    // Reproducible unequal amplitudes let the same dense starting vector
-    // couple to antisymmetric modes of degenerate orbital pairs.
-    std::minstd_rand weights(1);
-    constexpr auto weight_range =
-        static_cast<double>(std::minstd_rand::max() - std::minstd_rand::min());
-    for (std::size_t i = 0; i < candidates; ++i) {
-      const double weight = 0.5 + (weights() - weights.min()) / weight_range;
-      dense[i] = weight / std::max(diagonal[i], 0.05);
-      if (candidates != m) dense[candidates + i] = dense[i];
-    }
-    detail::extend_basis(basis, std::move(dense));
-    // Evaluate the residual of every initial Ritz vector. Individually
-    // converged unit directions can otherwise mask the mixed starting vector
-    // before its nonzero residual has enlarged the search space.
-    units = std::min({std::size_t(c.unit_guesses), std::size_t(requested_roots - 1), candidates});
+    // Keep at least one tracked root outside the exact-coordinate seed so
+    // individually converged unit directions cannot mask the dense probes.
+    units = std::min({std::size_t(c.unit_guesses), std::size_t(requested_roots - 1), candidates,
+                      subspace_bound > 1 ? subspace_bound - 1 : std::size_t{0}});
     std::partial_sort(order.begin(), order.begin() + units, order.end(),
                       [&](std::size_t a, std::size_t b) { return diagonal[a] < diagonal[b]; });
+    for (std::size_t k = 0; k < units; ++k) {
+      Vector e(m, 0.0);
+      e[order[k]] = 1.0;
+      if (candidates != m) e[candidates + order[k]] = 1.0;
+      detail::extend_basis(basis, std::move(e));
+    }
+    const auto available =
+        subspace_bound > basis.size() ? subspace_bound - basis.size() : std::size_t{0};
+    dense_count = static_cast<unsigned>(
+        std::min<std::size_t>(std::max(1u, c.dense_guesses), std::max<std::size_t>(1, available)));
+    for (unsigned seed = 1; seed <= dense_count && basis.size() < subspace_bound; ++seed)
+      detail::extend_basis(basis, detail::dense_trial_vector(m, candidates, diagonal, seed));
+  } else {
+    for (std::size_t k = 0; k < units; ++k) {
+      Vector e(m, 0.0);
+      e[order[k]] = 1.0;
+      if (candidates != m) e[candidates + order[k]] = 1.0;
+      detail::extend_basis(basis, std::move(e));
+    }
   }
-  for (std::size_t k = 0; k < units; ++k) {
-    Vector e(m, 0.0);
-    e[order[k]] = 1.0;
-    if (candidates != m) e[candidates + order[k]] = 1.0;
-    detail::extend_basis(basis, std::move(e));
-  }
+  std::vector<Vector> converged_positive_vectors;
   for (unsigned it = 0; it < c.max_iterations; ++it) {
     while (images.size() < basis.size()) {
       images.push_back(hessian_action(pb, st, basis[images.size()]));
@@ -602,19 +648,16 @@ inline LowestMode lowest_hessian_mode(const Problem& pb, const State& st,
       detail::axpy(-theta, vectors[r], residuals[r]);
       norms[r] = detail::norm(residuals[r]);
     }
-    // A common spatial rotation moves both spin determinants through the same
-    // angle. The resulting RHF curvature is twice the normalized spin-pair
-    // curvature that is returned for UHF coordinates.
-    const double physical_scale = pb.restricted ? 4.0 : 2.0;
     out.ritz_value = physical_scale * eigen.values[ritz[0]];
     out.vector = vectors[0];
     out.residual = *std::max_element(norms.begin(), norms.end());
     if (out.residual <= c.residual_tolerance) {
       out.ritz_converged = true;
+      converged_positive_vectors = std::move(vectors);
       break;
     }
     if (out.complete_rotation_space) break;
-    if (k + roots > c.max_subspace) {
+    if (k + roots > subspace_bound) {
       std::vector<Vector> collapsed, collapsed_images;
       for (std::size_t r = 0; r < roots; ++r) {
         Vector image(m, 0.0);
@@ -639,6 +682,90 @@ inline LowestMode lowest_hessian_mode(const Problem& pb, const State& st,
       extended = detail::extend_basis(basis, std::move(t)) || extended;
     }
     if (!extended) break;
+  }
+  if (!out.complete_rotation_space && out.ritz_converged && out.ritz_value >= 0.0 &&
+      basis.size() < candidates && c.complement_probe_iterations > 0) {
+    // Before certifying a positive Ritz value from an incomplete subspace,
+    // probe the unexplored orthogonal complement with fresh multi-sign dense
+    // directions deflated against the converged positive eigenvectors.
+    std::vector<Vector> probe_basis, probe_images;
+    for (unsigned offset = 1; offset <= 2u && probe_basis.size() < subspace_bound; ++offset) {
+      detail::extend_basis_excluding(
+          basis, probe_basis,
+          detail::dense_trial_vector(m, candidates, diagonal, dense_count + offset));
+    }
+    if (!probe_basis.empty()) {
+      bool descending = false;
+      bool probe_converged = false;
+      double last_physical_theta = std::numeric_limits<double>::infinity();
+      double last_residual = std::numeric_limits<double>::infinity();
+      Vector last_vector;
+      const unsigned max_probe_iters = std::max(c.complement_probe_iterations, c.max_iterations);
+      for (unsigned pit = 0; pit < max_probe_iters; ++pit) {
+        while (probe_images.size() < probe_basis.size()) {
+          probe_images.push_back(hessian_action(pb, st, probe_basis[probe_images.size()]));
+          ++out.hessian_actions;
+        }
+        const auto pk = probe_basis.size();
+        Vector psub(pk * pk);
+        for (std::size_t i = 0; i < pk; ++i)
+          for (std::size_t j = 0; j < pk; ++j)
+            psub[i * pk + j] = detail::dot(probe_basis[i], probe_images[j]);
+        detail::symmetrize(psub, pk);
+        const auto peigen = tensor::cpu_symmetric_eigen(std::move(psub), pk);
+        std::size_t best = 0;
+        for (std::size_t i = 1; i < pk; ++i)
+          if (peigen.values[i] < peigen.values[best]) best = i;
+        const double theta = peigen.values[best];
+        Vector vec(m, 0.0), res(m, 0.0);
+        for (std::size_t j = 0; j < pk; ++j) {
+          const double weight = peigen.vectors[j * pk + best];
+          detail::axpy(weight, probe_basis[j], vec);
+          detail::axpy(weight, probe_images[j], res);
+        }
+        detail::axpy(-theta, vec, res);
+        const double res_norm = detail::norm(res);
+        const double physical_theta = physical_scale * theta;
+        last_physical_theta = physical_theta;
+        last_residual = res_norm;
+        last_vector = vec;
+        if (physical_theta < 0.0 || physical_theta < out.ritz_value - c.residual_tolerance) {
+          descending = true;
+        }
+        if (res_norm <= c.residual_tolerance) {
+          probe_converged = true;
+          if (physical_theta < out.ritz_value) {
+            out.ritz_value = physical_theta;
+            out.vector = std::move(vec);
+            out.residual = res_norm;
+            out.ritz_converged = true;
+          }
+          break;
+        }
+        if (!descending && pit + 1 >= c.complement_probe_iterations) break;
+        if (pk + 1 > subspace_bound) {
+          Vector image(m, 0.0);
+          for (std::size_t j = 0; j < pk; ++j)
+            detail::axpy(peigen.vectors[j * pk + best], probe_images[j], image);
+          probe_basis = {vec};
+          probe_images = {std::move(image)};
+        }
+        Vector t(m);
+        for (std::size_t i = 0; i < m; ++i) {
+          double denominator = theta - diagonal[i];
+          if (std::abs(denominator) < 1e-4) denominator = denominator < 0.0 ? -1e-4 : 1e-4;
+          t[i] = res[i] / denominator;
+        }
+        if (!detail::extend_basis_excluding(converged_positive_vectors, probe_basis, std::move(t)))
+          break;
+      }
+      if (!probe_converged && last_physical_theta < 0.0 && last_physical_theta < out.ritz_value) {
+        out.ritz_value = last_physical_theta;
+        out.vector = std::move(last_vector);
+        out.residual = last_residual;
+        out.ritz_converged = false;
+      }
+    }
   }
   return out;
 }

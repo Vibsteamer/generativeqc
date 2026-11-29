@@ -27,6 +27,9 @@ DEFAULT_PRODUCTION_F12_BETA_BY_CARDINAL: dict[int, float] = {2: 0.9, 3: 1.0, 4: 
 DEFAULT_FROZEN_CORE_MIN_SHELL_GAP_EH = 0.05
 FROZEN_CORE_DEFINITION_VERSION = 2
 _MIN_CORE_OVERLAP = 0.9
+DEFAULT_ATOMIC_CORE_MAX_BUDGET_BYTES = 4 << 30
+DEFAULT_ATOMIC_CORE_FALLBACK_BUDGET_BYTES = 1 << 30
+_ATOMIC_CORE_HOST_HEADROOM_DIVISOR = 2
 
 
 def reject_diagnostic_components(components: Iterable[object]) -> None:
@@ -332,11 +335,43 @@ class FrozenOccupiedFrame:
         return (len(channels[0].indices), len(channels[-1].indices))
 
 
-@lru_cache(maxsize=128)
-def _atomic_core_orbitals(
-    basis: BasisSet, element: ElementBasis,
+def _resolve_atomic_core_budget_bytes(
+    budget_bytes: int | None = None,
+    *,
+    host_headroom_bytes: int | None = None,
+) -> int:
+    """Return a bounded host byte budget for one spherical atomic RHF solve."""
+    if budget_bytes is not None:
+        if isinstance(budget_bytes, bool) or not isinstance(budget_bytes, int) or budget_bytes <= 0:
+            raise ValueError(
+                f"atomic core budget_bytes must be a positive integer, got {budget_bytes!r}"
+            )
+        if budget_bytes >= 1 << 63:
+            raise ValueError(
+                f"atomic core budget_bytes must fit signed 64-bit bounds, got {budget_bytes!r}"
+            )
+        return budget_bytes
+    headroom = host_headroom_bytes
+    if headroom is None:
+        from ._f12_ram_hygiene import host_memory_headroom_bytes
+
+        headroom = host_memory_headroom_bytes()
+    if headroom is None:
+        return DEFAULT_ATOMIC_CORE_FALLBACK_BUDGET_BYTES
+    bounded = min(
+        headroom // _ATOMIC_CORE_HOST_HEADROOM_DIVISOR,
+        DEFAULT_ATOMIC_CORE_MAX_BUDGET_BYTES,
+    )
+    return max(1, bounded)
+
+
+def _compute_atomic_core_orbitals(
+    basis: BasisSet,
+    element: ElementBasis,
+    *,
+    budget_bytes: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cache a neutral native spherical HF result by basis and element/ECP identity."""
+    """Run one neutral native spherical HF solve under an explicit bounded budget."""
     import ctypes as ct
     from contextlib import ExitStack
 
@@ -352,6 +387,7 @@ def _atomic_core_orbitals(
     reduced = replace(basis, elements=(replace(element, shells=retained),))
     atom = (Atom(z, (0.0, 0.0, 0.0)),)
     multiplicity = 1 + (z - ecp) % 2
+    budget = _resolve_atomic_core_budget_bytes(budget_bytes)
     calc = Calculator(
         basis=reduced, method="rhf" if multiplicity == 1 else "uhf",
         device="cpu", density_fitting="none", initial_guess=None, precision="fp64",
@@ -380,13 +416,21 @@ def _atomic_core_orbitals(
         owners.callback(lib.generativeqc_context_destroy, ctx)
         system = calc._create_native_system(ctx, atom, 0, multiplicity)
         owners.callback(lib.generativeqc_system_destroy, system)
-        _native.check(lib, native(ctx, system, count, 256 << 20,
+        _native.check(lib, native(ctx, system, count, budget,
                                   coeff, coeff.size, energies, energies.size), context=ctx)
     full = np.zeros((rows.size, count))
     full[rows] = coeff
     full.setflags(write=False)
     energies.setflags(write=False)
     return full, energies
+
+
+@lru_cache(maxsize=128)
+def _atomic_core_orbitals(
+    basis: BasisSet, element: ElementBasis,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cache a neutral native spherical HF result by basis and element/ECP identity."""
+    return _compute_atomic_core_orbitals(basis, element)
 
 
 def _atomic_core_projector(

@@ -1,9 +1,11 @@
 """Contract live molecular F12 adjoints in the orbital and fitting AO bases."""
 
 import ctypes as ct
+import itertools
 import json
 import time
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,6 +17,7 @@ from ._f12_focal_integral_kernel import (
     DEFAULT_SLATER_FIT_NORMALIZATION,
     LEGACY_SLATER_NORM_CODE,
     bind,
+    bind_spherical_forward,
     bind_spherical_weighted,
     channel_name,
     compare_reference,
@@ -224,6 +227,161 @@ class ShellProjection:
         values = np.empty(self.shape)
         self.spherical_values_into(cartesian, values, 0, len(self.blocks))
         return values
+
+
+@dataclass(frozen=True, eq=False)
+class AuxiliaryTile:
+    """Whole fitting shells [shell_start, shell_stop), i.e. AO rows [row_start, row_stop).
+
+    The shell tables keep the leading orbital shells of the descriptor (all of
+    them for row tiles) and only this tile's fitting shells, so the direct
+    spherical kernels evaluate exactly these rows of the [Q, norb, norb] AO
+    operator over those orbitals or contract exactly these rows of its adjoint.
+    """
+
+    shell_start: int
+    shell_stop: int
+    row_start: int
+    row_stop: int
+    shells: np.ndarray
+    primitives: np.ndarray
+    prim_offsets: np.ndarray
+    descriptor: dict
+
+    @property
+    def rows(self) -> slice:
+        return slice(self.row_start, self.row_stop)
+
+    def shell_tables(self, layout: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """Shell and primitive tables of the orbital shells and this tile's fitting shells."""
+        shells, primitives = self.shells, self.primitives
+        return {
+            "angular": np.ascontiguousarray(np.asarray(layout["angular"])[shells], dtype=np.int32),
+            "atom": np.ascontiguousarray(np.asarray(layout["atom"])[shells], dtype=np.int32),
+            "centers": np.ascontiguousarray(np.asarray(layout["centers"])[shells], dtype=np.float64),
+            "exponents": np.ascontiguousarray(
+                np.asarray(layout["exponents"])[primitives], dtype=np.float64
+            ),
+            "radial": np.ascontiguousarray(np.asarray(layout["radial"])[primitives], dtype=np.float64),
+            "prim_offsets": self.prim_offsets,
+        }
+
+
+def _tile_layout(
+    layout: Mapping[str, np.ndarray], library: Path, host_reference: bool
+) -> tuple[dict, np.ndarray] | None:
+    """Spherical AO descriptor and primitive offsets when the direct kernels evaluate tiles."""
+    if any(
+        binder(library, kind, host_reference) is None
+        for binder, kind in (
+            (bind_spherical_forward, "coulomb"),
+            (bind_spherical_forward, "geminal"),
+            (bind_spherical_weighted, "coulomb"),
+            (bind_spherical_weighted, "geminal"),
+        )
+    ):
+        return None
+    desc = spherical_layout_descriptor(layout, "ao")
+    if desc is None:
+        return None
+    offsets = np.asarray(layout["prim_offsets"], dtype=np.int64)
+    if offsets[0] != 0:
+        raise ValueError("primitive offsets must start at zero")
+    return desc, offsets
+
+
+def _tile(desc: dict, offsets: np.ndarray, orbitals: int, start: int, stop: int) -> AuxiliaryTile:
+    """Tile of the first orbitals orbital shells and the fitting shells [start, stop)."""
+    sph = desc["sph_offsets"]
+    nshell = len(sph)
+    row_start = int(sph[start])
+    row_stop = int(sph[stop]) if stop < nshell else desc["naux_sph"]
+    kept = np.concatenate((np.arange(orbitals), np.arange(start, stop)))
+    primitives = np.concatenate(
+        (np.arange(offsets[orbitals]), np.arange(offsets[start], offsets[stop]))
+    )
+    prim_offsets = np.concatenate(
+        (offsets[: orbitals + 1], offsets[start + 1 : stop + 1] - offsets[start] + offsets[orbitals])
+    ).astype(np.int32)
+    descriptor = {
+        **desc,
+        "nshell": len(kept),
+        "orbital_shell_count": orbitals,
+        "norb_sph": (
+            desc["norb_sph"] if orbitals == desc["orbital_shell_count"] else int(sph[orbitals])
+        ),
+        "naux_sph": row_stop - row_start,
+        "sph_offsets": np.concatenate((sph[:orbitals], sph[start:stop] - sph[start])).astype(
+            np.int32
+        ),
+        "nblocks": (stop - start) * (orbitals * (orbitals + 1) // 2),
+    }
+    return AuxiliaryTile(start, stop, row_start, row_stop, kept, primitives, prim_offsets, descriptor)
+
+
+def auxiliary_tiles(
+    layout: Mapping[str, np.ndarray],
+    max_bytes: int,
+    library: Path,
+    *,
+    host_reference: bool,
+) -> tuple[AuxiliaryTile, ...]:
+    """Split the fitting shells into whole-shell tiles of at most max_bytes FP64 AO rows.
+
+    A fitting shell wider than the limit forms its own tile. Returns () unless the
+    layout has the canonical spherical ordering and the library exports the direct
+    spherical forward and weighted kernels that evaluate one tile.
+    """
+    if max_bytes < 1:
+        raise ValueError("auxiliary tile limit must be positive")
+    found = _tile_layout(layout, library, host_reference)
+    if found is None:
+        return ()
+    desc, offsets = found
+    angular = np.asarray(layout["angular"])
+    orbital = desc["orbital_shell_count"]
+    norb, naux = desc["norb_sph"], desc["naux_sph"]
+    limit = max(1, int(max_bytes) // (norb * norb * 8))
+    bounds = [orbital]
+    rows = 0
+    for shell in range(orbital, len(angular)):
+        width = 2 * int(angular[shell]) + 1
+        if rows and rows + width > limit:
+            bounds.append(shell)
+            rows = 0
+        rows += width
+    bounds.append(len(angular))
+    tiles = tuple(
+        _tile(desc, offsets, orbital, start, stop) for start, stop in itertools.pairwise(bounds)
+    )
+    if tiles[0].row_start != 0 or tiles[-1].row_stop != naux:
+        raise ValueError("auxiliary tiles do not cover the fitting rows")
+    return tiles
+
+
+def leading_orbital_tile(
+    layout: Mapping[str, np.ndarray],
+    orbitals: int,
+    library: Path,
+    *,
+    host_reference: bool,
+) -> AuxiliaryTile | None:
+    """One tile of every fitting row over the orbital AOs [0, orbitals).
+
+    The direct kernels then evaluate the leading [Q, orbitals, orbitals] block of an
+    AO operator from those orbital shell pairs alone; every block is computed exactly
+    as in the whole panel. Returns None unless orbitals ends an orbital shell before
+    the last one and the layout and library support row tiles.
+    """
+    found = _tile_layout(layout, library, host_reference)
+    if found is None:
+        return None
+    desc, offsets = found
+    sph, orbital = desc["sph_offsets"], desc["orbital_shell_count"]
+    ends = [shell for shell in range(1, orbital) if int(sph[shell]) == orbitals]
+    if not ends:
+        return None
+    return _tile(desc, offsets, ends[0], orbital, len(sph))
 
 
 def _contract_spherical_direct(
@@ -547,8 +705,13 @@ def contract_single_channel(
     budget_mib: int = 512,
     coulomb_library: Path | None = None,
     slater_normalization: str = DEFAULT_SLATER_FIT_NORMALIZATION,
+    tile: AuxiliaryTile | None = None,
 ) -> np.ndarray:
-    """Contract ONE single (group, operator) spherical adjoint directly into its [natoms, 3] nuclear gradient."""
+    """Contract ONE single (group, operator) spherical adjoint directly into its [natoms, 3] nuclear gradient.
+
+    With an auxiliary tile, weight holds only the tile's rows of the AO adjoint
+    and the result is that tile's share of the gradient.
+    """
     if not 0 < budget_mib <= (2**64 - 1) >> 20:
         raise ValueError("invalid molecular sink budget")
     if group not in ("metric", "ao") or operator not in _OPCODES:
@@ -562,6 +725,26 @@ def contract_single_channel(
     budget_bytes = budget_mib << 20
 
     sph_fn = bind_spherical_weighted(lib, kind, host_reference)
+    if tile is not None:
+        if group != "ao" or sph_fn is None:
+            raise ValueError("auxiliary tiles contract AO adjoints with the direct spherical kernel")
+        row = _contract_spherical_direct(
+            {**topology, **tile.shell_tables(topology)},
+            metadata,
+            tile.descriptor,
+            sph_fn,
+            group,
+            operator,
+            weight,
+            budget_bytes,
+            host_reference,
+            norm_code,
+        )
+        if not row["contraction_checks_passed"]:
+            raise ArithmeticError(
+                f"The molecular shell nuclear derivative failed contraction checks for {label}"
+            )
+        return np.asarray(row["gradient_Eh_per_bohr"], dtype=np.float64)
     desc = spherical_layout_descriptor(topology, group) if sph_fn is not None else None
     if sph_fn is not None and desc is not None:
         row = _contract_spherical_direct(

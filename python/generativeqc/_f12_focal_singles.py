@@ -19,8 +19,11 @@ if TYPE_CHECKING:
     from generativeqc_compiler.tensor import Execution, Program
 
     from ._f12_ao_mo_native import CabsSinglesNativeOps
+    from ._f12_ext_fock_native import ExtFockNative
+    from ._f12_focal_integral_sink import AuxiliaryTile
     from ._f12_focal_one_electron import FocalOneElectron
     from ._f12_focal_reference import FocalReference
+    from ._f12_ram_hygiene import AuxiliaryRowStream
     from .experimental.f12_focal import FocalRequest
 
 
@@ -100,6 +103,18 @@ def _validate_ao_symmetry(h: np.ndarray, three_center: np.ndarray) -> None:
             raise ValueError("physical AO three-center Coulomb integral is asymmetric")
 
 
+def _ext_fock_reverse_ops(ops: CabsSinglesNativeOps, cuda: bool) -> ExtFockNative | None:
+    """Bind the extended-Fock pullback primitives of the library that serves the CABS ops."""
+    from ._f12_ext_fock_native import resolve_ext_fock_native
+
+    try:
+        return resolve_ext_fock_native(
+            cuda=cuda, native_library=ops.library_name, host_reference=ops.host_reference
+        )
+    except OSError:
+        return None
+
+
 def _verify_obs_three_center_identity(
     full_three_center: np.ndarray,
     obs_three_center: np.ndarray,
@@ -132,7 +147,11 @@ def _relaxed_weights_aot(
     *,
     cabs_frame_bar: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-    """AOT zero-JIT CABS singles orbital relaxation and nuclear source weights."""
+    """AOT zero-JIT CABS singles orbital relaxation and nuclear source weights.
+
+    Without a three_center weight, returns its [Q, obs, obs] leading-block
+    increment as three_center_obs instead.
+    """
     from scipy.sparse.linalg import LinearOperator, minres
 
     from ._f12_ao_mo_native import (
@@ -442,18 +461,312 @@ def _relaxed_weights_aot(
     overlap[:obs, :obs] += bars["overlap_ao"]
     h_out = weights["hcore"].copy()
     h_out[:obs, :obs] += bars["hcore_ao"]
-    three_out = (
-        weights["three_center"]
-        if weights["three_center"].flags.writeable
-        else weights["three_center"].copy()
+    relaxed = {"overlap": overlap, "hcore": h_out}
+    if "three_center" in weights:
+        three_out = (
+            weights["three_center"]
+            if weights["three_center"].flags.writeable
+            else weights["three_center"].copy()
+        )
+        three_out[:, :obs, :obs] += bars["ao_coulomb"]
+        relaxed["three_center"] = three_out
+    else:
+        relaxed["three_center_obs"] = bars["ao_coulomb"]
+    relaxed["metric"] = weights["metric"] + bars["metric/coulomb"]
+    return relaxed
+
+
+def _native_fock_singles(
+    fock_ao: tuple[np.ndarray, np.ndarray],
+    frames: list[np.ndarray],
+    reference: FocalReference,
+    spins: tuple[int, int],
+    occupied: tuple[int, int],
+    *,
+    same_full_frame: bool,
+    cuda: bool,
+    pullback: bool,
+    library: ctypes.CDLL | None,
+) -> tuple[list[np.ndarray], list[float], list[float], list[np.ndarray | None]]:
+    """Each spin's extended Fock, singles energy, OBS Fock error and optional singles seed."""
+    from ._f12_cabs_fock import _project
+
+    if same_full_frame:
+        f_a, e_a, err_a, bar_a = _singles_from_fock(
+            _project(fock_ao[0], frames[0], cuda, library),
+            reference.orbital_energies[spins[0]],
+            occupied[0],
+            cuda,
+            pullback,
+            library,
+        )
+        return [f_a, f_a.copy()], [e_a, e_a], [err_a, err_a], [bar_a, bar_a] if pullback else []
+    focks = [_project(f, frame, cuda, library) for f, frame in zip(fock_ao, frames, strict=True)]
+    matrices: list[np.ndarray] = []
+    energies: list[float] = []
+    errors: list[float] = []
+    seeds: list[np.ndarray | None] = []
+    for k, occ, raw_fock in zip(spins, occupied, focks, strict=True):
+        f, energy, err, bar = _singles_from_fock(
+            raw_fock, reference.orbital_energies[k], occ, cuda, pullback, library
+        )
+        matrices.append(f)
+        energies.append(energy)
+        errors.append(err)
+        if pullback:
+            seeds.append(bar)
+    return matrices, energies, errors, seeds
+
+
+def _native_singles_weights(
+    ops: CabsSinglesNativeOps,
+    request: FocalRequest,
+    reference: FocalReference,
+    one: FocalOneElectron,
+    complement: np.ndarray,
+    frame_bars: tuple[np.ndarray, np.ndarray],
+    core_bar: np.ndarray,
+    metric_bar: np.ndarray,
+    three_center_bar: np.ndarray | None,
+    *,
+    relax: bool,
+    obs_panel: np.ndarray | None,
+    whitener: np.ndarray,
+    library: ctypes.CDLL | None,
+    relative_cutoff: float,
+    budget_mib: int,
+) -> dict[str, np.ndarray]:
+    """Check the CABS frame cotangent and assemble the source weights, relaxed on request."""
+    from ._f12_ao_mo_native import run_cabs_frame_kernel_cotangent
+    from ._f12_focal_projector import compensated_cabs_frame_cotangent_checks
+
+    s, obs = one.overlap, one.obs_ao_count
+    ga, gb = frame_bars
+    cg = ga[:, obs:] + gb[:, obs:]
+    transfer = run_cabs_frame_kernel_cotangent(ops, s, complement, cg)
+    if not compensated_cabs_frame_cotangent_checks(
+        s, obs, complement, cg, transfer, check_dual_gram=True
+    ):
+        raise ValueError(
+            "CABS singles frame cotangent failed the orbital gauge or kernel reconstruction check"
+        )
+    cobs = np.stack([ga[:obs, :obs], gb[:obs, :obs]])
+    weights = {"hcore": core_bar, "metric": metric_bar}
+    if three_center_bar is not None:
+        weights["three_center"] = three_center_bar
+    weights["obs_coefficients"] = (
+        cobs if len(reference.occupied) == 2 else np.sum(cobs, axis=0, keepdims=True)
     )
-    three_out[:, :obs, :obs] += bars["ao_coulomb"]
-    return {
-        "overlap": overlap,
-        "hcore": h_out,
-        "three_center": three_out,
-        "metric": weights["metric"] + bars["metric/coulomb"],
-    }
+    weights["cabs_kernel"] = transfer["kernel_bar"]
+    if not relax:
+        return weights
+    assert obs_panel is not None
+    return _relaxed_weights_aot(
+        ops,
+        request,
+        reference,
+        one,
+        complement,
+        obs_panel,
+        whitener,
+        weights,
+        library,
+        relative_cutoff,
+        budget_mib,
+        cabs_frame_bar=cg,
+    )
+
+
+def _row_tiled_cabs_singles(
+    ext: ExtFockNative,
+    ops: CabsSinglesNativeOps,
+    rows: AuxiliaryRowStream,
+    request: FocalRequest,
+    reference: FocalReference,
+    one: FocalOneElectron,
+    complement: np.ndarray,
+    frames: list[np.ndarray],
+    spins: tuple[int, int],
+    whitener: np.ndarray,
+    obs_three_center: np.ndarray | None,
+    *,
+    pullback: bool,
+    relax: bool,
+    cuda: bool,
+    library: ctypes.CDLL | None,
+    relative_cutoff: float,
+    budget_mib: int,
+    retained_budget: int | None,
+) -> FocalCabsSingles:
+    """CABS singles that read the [Q, AO, AO] JKFit panel one auxiliary row tile at a time.
+
+    With obs_three_center, two passes over the tiles replace the panel: the input
+    checks with the occupied half transforms and the Coulomb matrix, and the
+    pullback. Without it, the Coulomb matrix needs a pass of its own. The
+    three_center weight goes to rows.sink tile by tile and the weights omit it.
+    """
+    from ._f12_ext_fock_native import (
+        ext_fock_raw_bar_rows,
+        tiled_ext_fock_forward,
+        tiled_ext_fock_reverse,
+    )
+
+    h = one.hcore
+    atomic, obs, q = len(h), one.obs_ao_count, len(whitener)
+    rows.check(q)
+    oa, ob = (reference.occupied[k] for k in spins)
+    obs_rows = (
+        np.empty((q, obs, obs), dtype=np.float64)
+        if pullback and relax and obs_three_center is None
+        else None
+    )
+    if retained_budget is not None:
+        tile_rows = max(tile.row_stop - tile.row_start for tile in rows.tiles)
+        retained = (
+            (tile_rows * atomic * atomic + (0 if obs_rows is None else obs_rows.size)) * 8
+            + whitener.nbytes
+            + (3 * q * max(oa, ob) * atomic + 2 * atomic * atomic) * 8
+        )
+        if retained > retained_budget:
+            raise ValueError("tensor interpreter logical retained-byte budget exceeded")
+
+    def checked_tile(tile: AuxiliaryTile, raw: np.ndarray) -> None:
+        if (
+            not isinstance(raw, np.ndarray)
+            or raw.dtype != np.float64
+            or raw.shape != (tile.row_stop - tile.row_start, atomic, atomic)
+            or not np.isfinite(raw).all()
+        ):
+            raise ValueError(
+                "CABS singles streamed three_center shape, FP64 type or values disagree"
+            )
+        _validate_ao_symmetry(h, raw)
+        if obs_three_center is not None:
+            if not np.array_equal(raw[:, :obs, :obs], obs_three_center[tile.rows]):
+                raise ValueError(
+                    "obs_three_center does not match the leading OBS block of three_center"
+                )
+        elif obs_rows is not None:
+            obs_rows[tile.rows] = raw[:, :obs, :obs]
+
+    def padded(k: int, occ: int) -> np.ndarray | None:
+        if occ == 0:
+            return None
+        frame = np.zeros((atomic, occ), dtype=np.float64)
+        frame[:obs] = reference.coefficients[k][:, :occ]
+        return frame
+
+    occ_a, occ_b = padded(spins[0], oa), padded(spins[1], ob)
+    same_occ = oa == ob and (
+        len(reference.occupied) == 1 or oa == 0 or np.array_equal(occ_a, occ_b)
+    )
+    same_frame = same_occ and oa > 0
+    load = partial(rows.load, "ao_coulomb")
+    factors = tiled_ext_fock_forward(
+        ext,
+        rows.tiles,
+        load,
+        whitener,
+        atomic,
+        occ_a,
+        occ_a if same_frame else occ_b,
+        same_occ_frame=same_frame,
+        inspect=checked_tile,
+        obs_block=obs_three_center,
+    )
+    fock_ao = (h + factors.j - factors.K_a, h + factors.j - factors.K_b)
+    same_full_frame = len(reference.occupied) == 1 or (
+        oa == ob
+        and np.array_equal(frames[0], frames[1])
+        and np.array_equal(reference.orbital_energies[0], reference.orbital_energies[1])
+    )
+    matrices, energies, errors, seeds = _native_fock_singles(
+        fock_ao,
+        frames,
+        reference,
+        spins,
+        (oa, ob),
+        same_full_frame=same_full_frame,
+        cuda=cuda,
+        pullback=pullback,
+        library=library,
+    )
+    weights = None
+    if pullback:
+        assert rows.sink is not None and seeds[0] is not None and seeds[1] is not None
+        same_spin = same_full_frame and (
+            seeds[0] is seeds[1] or np.array_equal(seeds[0], seeds[1])
+        )
+        ga = np.zeros((atomic, frames[0].shape[1]), dtype=np.float64)
+        gb = np.zeros_like(ga)
+        seed_a = ext.congruence_rev(frames[0], fock_ao[0], seeds[0], ga)
+        seed_b = seed_a if same_spin else ext.congruence_rev(frames[1], fock_ao[1], seeds[1], gb)
+        bar_g = 2.0 * seed_a if same_spin else seed_a + seed_b
+        # Both spins of one frame share a pass: their panel and metric cotangents add.
+        rev_b = None if same_spin else occ_b
+        dens_a = None if occ_a is None else np.zeros(occ_a.shape, dtype=np.float64)
+        dens_b = None if rev_b is None else np.zeros(rev_b.shape, dtype=np.float64)
+        bar_r_a, bar_r_b, metric_bar = tiled_ext_fock_reverse(
+            ext,
+            rows.tiles,
+            load,
+            whitener,
+            occ_a,
+            rev_b,
+            factors.R_a,
+            None if rev_b is None else factors.R_b,
+            factors.D_a,
+            None if rev_b is None else factors.D_b,
+            bar_g,
+            None if occ_a is None else -seed_a,
+            None if rev_b is None else -seed_b,
+            dens_a,
+            dens_b,
+        )
+        if same_spin:
+            metric_bar *= 2.0
+            if bar_r_a is not None:
+                bar_r_a *= 2.0
+        if dens_a is not None:
+            ga[:obs, :oa] += dens_a[:obs]
+        if dens_b is not None:
+            gb[:obs, :ob] += dens_b[:obs]
+        if same_spin:
+            gb = ga.copy()
+        weights = _native_singles_weights(
+            ops,
+            request,
+            reference,
+            one,
+            complement,
+            (ga, gb),
+            bar_g,
+            metric_bar,
+            None,
+            relax=relax,
+            obs_panel=obs_three_center if obs_rows is None else obs_rows,
+            whitener=whitener,
+            library=library,
+            relative_cutoff=relative_cutoff,
+            budget_mib=budget_mib,
+        )
+        del obs_rows
+        obs_bar = weights.pop("three_center_obs", None)
+        for tile in rows.tiles:
+            bar_rows = ext_fock_raw_bar_rows(
+                ext, tile.rows, atomic, occ_a, rev_b, bar_r_a, bar_r_b, factors.rho, bar_g
+            )
+            if obs_bar is not None:
+                bar_rows[:, :obs, :obs] += obs_bar[tile.rows]
+            rows.sink("ao_coulomb", tile, bar_rows)
+            del bar_rows
+    return FocalCabsSingles(
+        reference.energy + sum(energies),
+        tuple(energies),
+        np.stack(matrices),
+        tuple(errors),
+        weights,
+    )
 
 
 def reference_cabs_singles(
@@ -474,6 +787,7 @@ def reference_cabs_singles(
     shell_library: Path | str | ctypes.CDLL | None = None,
     three_center_loader: Callable[[], np.ndarray] | None = None,
     obs_three_center: np.ndarray | None = None,
+    three_center_rows: AuxiliaryRowStream | None = None,
 ) -> FocalCabsSingles:
     """Evaluate singles in the same canonical determinant, OBS/OptRI and full-rank JKFit.
 
@@ -490,6 +804,10 @@ def reference_cabs_singles(
     overlap cutoff must match the supplied complementary frame. budget_mib limits
     the default CPU interpreter's logical retained arrays per TensorIR graph
     and the orbital solver workspace. A supplied runner owns its graph budget.
+    three_center_rows splits the loaded panel into auxiliary row tiles. When the native extended-Fock
+    primitives serve the CABS library, every pass then holds one tile, the
+    three_center weight goes to three_center_rows.sink tile by tile, and the
+    weights omit it; otherwise three_center_loader serves the whole panel.
     """
     from generativeqc_compiler.mp2.f12_frame_response import frame_kernel_cotangent
     from generativeqc_compiler.tensor import execute
@@ -551,6 +869,10 @@ def reference_cabs_singles(
         )
     if three_center is None and three_center_loader is None:
         raise ValueError("CABS singles requires three_center or three_center_loader")
+    if three_center_rows is not None and (
+        three_center is not None or three_center_rows.sink is None
+    ):
+        raise ValueError("three_center_rows streams a loaded three_center panel into its sink")
     checks = [
         (s, (atomic, atomic)),
         (h, (atomic, atomic)),
@@ -612,9 +934,7 @@ def reference_cabs_singles(
         resolve_cabs_singles_ops,
         run_cabs_fock_fwd,
         run_cabs_fock_rev,
-        run_cabs_frame_kernel_cotangent,
     )
-    from ._f12_cabs_fock import _project
 
     ops = resolve_cabs_singles_ops(
         run,
@@ -623,6 +943,29 @@ def reference_cabs_singles(
     )
 
     if ops is not None:
+        rows_ext = None if three_center_rows is None else _ext_fock_reverse_ops(ops, cuda)
+        if rows_ext is not None:
+            assert three_center_rows is not None
+            return _row_tiled_cabs_singles(
+                rows_ext,
+                ops,
+                three_center_rows,
+                request,
+                reference,
+                one,
+                complement,
+                frames,
+                spins,
+                whitener,
+                obs_three_center,
+                pullback=pullback,
+                relax=relax,
+                cuda=cuda,
+                library=library,
+                relative_cutoff=relative_cutoff,
+                budget_mib=budget_mib,
+                retained_budget=budget if not cuda and run is None else None,
+            )
         tc_loaded_here = three_center is None
         tc_local = three_center_loader() if tc_loaded_here else three_center
         assert tc_local is not None
@@ -685,38 +1028,17 @@ def reference_cabs_singles(
         if not pullback and tc_loaded_here:
             del tc_local
             tc_local = None
-        if same_full_frame:
-            f_ext_a = _project(fock_ao_a, frames[0], cuda, library)
-            f_a, e_a, err_a, bar_a = _singles_from_fock(
-                f_ext_a, reference.orbital_energies[spins[0]], oa, cuda, pullback, library
-            )
-            matrices = [f_a, f_a.copy()]
-            energies = [e_a, e_a]
-            errors = [err_a, err_a]
-            seeds = [bar_a, bar_a] if pullback else []
-        else:
-            focks = [
-                _project(fock_ao_a, frames[0], cuda, library),
-                _project(fock_ao_b, frames[1], cuda, library),
-            ]
-            matrices = []
-            energies = []
-            errors = []
-            seeds = []
-            for k, occ, raw_fock in zip(spins, (oa, ob), focks, strict=True):
-                f, energy, err, bar = _singles_from_fock(
-                    raw_fock,
-                    reference.orbital_energies[k],
-                    occ,
-                    cuda,
-                    pullback,
-                    library,
-                )
-                matrices.append(f)
-                energies.append(energy)
-                errors.append(err)
-                if pullback:
-                    seeds.append(bar)
+        matrices, energies, errors, seeds = _native_fock_singles(
+            (fock_ao_a, fock_ao_b),
+            frames,
+            reference,
+            spins,
+            (oa, ob),
+            same_full_frame=same_full_frame,
+            cuda=cuda,
+            pullback=pullback,
+            library=library,
+        )
         weights = None
         if pullback:
             assert rho_val is not None and tc_local is not None
@@ -755,40 +1077,24 @@ def reference_cabs_singles(
             if tc_loaded_here:
                 del tc_local
                 tc_local = None
-            cg = ga[:, obs:] + gb[:, obs:]
-            transfer = run_cabs_frame_kernel_cotangent(ops, s, complement, cg)
-            if not compensated_cabs_frame_cotangent_checks(
-                s, obs, complement, cg, transfer, check_dual_gram=True
-            ):
-                raise ValueError(
-                    "CABS singles frame cotangent failed the orbital gauge or kernel reconstruction check"
-                )
-            cobs = np.stack([ga[:obs, :obs], gb[:obs, :obs]])
-            weights = {
-                "hcore": core_bar,
-                "metric": metric_bar,
-                "three_center": three_center_bar,
-                "obs_coefficients": cobs
-                if expected == 2
-                else np.sum(cobs, axis=0, keepdims=True),
-                "cabs_kernel": transfer["kernel_bar"],
-            }
-            if relax:
-                weights = _relaxed_weights_aot(
-                    ops,
-                    request,
-                    reference,
-                    one,
-                    complement,
-                    obs_panel_aot,
-                    whitener,
-                    weights,
-                    library,
-                    relative_cutoff,
-                    budget_mib,
-                    cabs_frame_bar=cg,
-                )
-            del obs_panel_aot
+            weights = _native_singles_weights(
+                ops,
+                request,
+                reference,
+                one,
+                complement,
+                (ga, gb),
+                core_bar,
+                metric_bar,
+                three_center_bar,
+                relax=relax,
+                obs_panel=obs_panel_aot,
+                whitener=whitener,
+                library=library,
+                relative_cutoff=relative_cutoff,
+                budget_mib=budget_mib,
+            )
+            del obs_panel_aot, three_center_bar
         return FocalCabsSingles(
             reference.energy + sum(energies),
             tuple(energies),

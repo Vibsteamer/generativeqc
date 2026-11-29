@@ -828,4 +828,8 @@ macro(generativeqc_add_native_tests)
   generativeqc_native_test(generativeqc_perf2_focal_reference_publication_tests
                        tests/native/test_perf2_focal_reference_publication.cpp NO_SRC_INCLUDE)
   set_tests_properties(generativeqc_perf2_focal_reference_publication_tests PROPERTIES TIMEOUT 300)
+
+  # P3-Closeout-Core native tests
+  generativeqc_native_test(generativeqc_focal_hf_stability_orthogonal_tests
+                       tests/native/test_focal_hf_stability_orthogonal.cpp)
 endmacro()

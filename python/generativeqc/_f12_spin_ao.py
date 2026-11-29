@@ -8,7 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import threading
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 import weakref
 
 import numpy as np
@@ -32,6 +32,9 @@ from ._f12_ao_mo_native import (
 )
 from ._f12_spin_fock import _tile_groups, default_auxiliary_batch_size
 from ._f12_spin_pairs import batch_execute
+
+if TYPE_CHECKING:
+    from ._f12_ram_hygiene import AuxiliaryRowStream
 
 _OPERATORS = {
     "hcore": "hcore",
@@ -511,6 +514,43 @@ def unrestricted_orbital_sources(
     )
 
 
+def _project_row_tiles(
+    row_stream: "AuxiliaryRowStream",
+    ao_name: str,
+    spins: list[tuple[str, int]],
+    coefficients: dict[str, np.ndarray],
+    shape: tuple[int, int, int],
+    field: str,
+    graph_ao_name: str,
+    run: Callable,
+    ops: AoMoNativeOps | None,
+) -> dict[str, np.ndarray]:
+    """Project one streamed AO operator for every spin while holding one auxiliary row tile."""
+    nc, ext, aux = shape
+    values: dict[str, np.ndarray] = {}
+    for tile in row_stream.tiles:
+        rows = row_stream.load(ao_name, tile)
+        for spin, occ in spins:
+            part = project_ao_operator_tiled(
+                nc,
+                ext,
+                occ,
+                tile.row_stop - tile.row_start,
+                field,
+                graph_ao_name,
+                coefficients[spin],
+                rows,
+                run,
+                _ops=ops,
+            )
+            if spin not in values:
+                values[spin] = np.empty((aux, *part.shape[1:]), dtype=np.float64)
+            values[spin][tile.rows] = part
+            del part
+        del rows
+    return values
+
+
 def _orbital_sources(
     space: tuple[int, int, int, int, int],
     ao: dict[str, np.ndarray],
@@ -525,6 +565,7 @@ def _orbital_sources(
     skip_coulomb_fit_solve: bool = False,
     shell_library: Path | str | ct.CDLL | None = None,
     host_reference: bool | None = None,
+    row_stream: "AuxiliaryRowStream | None" = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
     # A combined energy/response evaluation owns the forward buffers through
     # the reverse pass. Standalone evaluations build their own projections.
@@ -542,6 +583,10 @@ def _orbital_sources(
         ao["coefficients_alpha"], ao["coefficients_beta"]
     )
     ao_loader = ao.get("__ao_loader__")
+    if row_stream is not None:
+        if ao_loader is None or projected is not None or orbital_weights is not None:
+            raise ValueError("auxiliary row tiles serve forward projections of streamed panels")
+        row_stream.check(aux)
     ops = resolve_ao_mo_ops(
         run,
         ao,
@@ -855,13 +900,37 @@ def _orbital_sources(
                     continue
 
         stream_this = ao_loader is not None and ao_name not in ao
-        ao_mat = ao_loader(ao_name) if stream_this else ao[ao_name]
+        tiled = stream_this and row_stream is not None
+        ao_mat = None if tiled else (ao_loader(ao_name) if stream_this else ao[ao_name])
         sink_this = bars is not None and ao_bar_sink is not None
         bar_ao_mat = None
         target_bar_ao = None
 
         # Forward pass (and metric solve for Coulomb)
         if projected is None:
+            tiled_spins = [
+                (spin, obs if use_obs_coul else occ)
+                for spin, occ in occupied.items()
+                if tiled
+                and _spin_has_field(spin, occ, op, field)
+                and not (same_spin and spin == "beta")
+                and not (use_occ_coul and occ == 0)
+            ]
+            tiled_values = (
+                _project_row_tiles(
+                    row_stream,
+                    ao_name,
+                    tiled_spins,
+                    {spin: ao["coefficients_" + spin] for spin in occupied},
+                    (nc, ext, aux),
+                    graph_field,
+                    graph_ao_name,
+                    run,
+                    ops,
+                )
+                if tiled_spins
+                else {}
+            )
             for spin, occ in occupied.items():
                 if not _spin_has_field(spin, occ, op, field):
                     continue
@@ -887,17 +956,21 @@ def _orbital_sources(
                 else:
                     with _PROJECTED_CACHE_LOCK:
                         _PROJECTED_CACHE_STATS["projection_calls"] += 1
-                    proj_val = project_ao_operator_tiled(
-                        nc,
-                        ext,
-                        proj_occ,
-                        aux,
-                        graph_field,
-                        graph_ao_name,
-                        ao["coefficients_" + spin],
-                        ao_mat,
-                        run,
-                        _ops=ops,
+                    proj_val = (
+                        tiled_values.pop(spin)
+                        if tiled
+                        else project_ao_operator_tiled(
+                            nc,
+                            ext,
+                            proj_occ,
+                            aux,
+                            graph_field,
+                            graph_ao_name,
+                            ao["coefficients_" + spin],
+                            ao_mat,
+                            run,
+                            _ops=ops,
+                        )
                     )
                 if cache_eligible and cache_key is not None:
                     proj_val = _freeze_readonly(proj_val)
