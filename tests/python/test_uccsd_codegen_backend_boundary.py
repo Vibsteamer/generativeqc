@@ -73,7 +73,7 @@ concept HasHostResidual = requires(const Input& input, double* arena) {
 };
 template<class Feeds>
 concept HasHostResponse = requires(const Feeds& feeds, double* arena) {
-  response_evaluate(std::string{"cc"},1,1,1,1,2,2,1,feeds,arena,1);
+  response_evaluate(std::string{"cc"},1,1,1,1,2,2,1,0,feeds,arena,1);
 };
 
 int main() {
@@ -85,20 +85,20 @@ int main() {
   static_assert(HasHostResponse<ResponseFeeds>);
 #endif
   const auto arena_size = required(1,1,1,1);
-  const auto response_size = response_required("cc",1,1,1,1,2,2,1);
-  const auto inputs = response_inputs("cc",1,1,1,1,2,2,1);
-  const auto outputs = response_outputs("cc",1,1,1,1,2,2,1);
+  const auto response_size = response_required("cc",1,1,1,1,2,2,1,0);
+  const auto inputs = response_inputs("cc",1,1,1,1,2,2,1,0);
+  const auto outputs = response_outputs("cc",1,1,1,1,2,2,1,0);
   assert(outputs.at("correlation_energy") == 1);
   bool rejected = false;
   try { checked_product({std::numeric_limits<std::size_t>::max(),2}); }
   catch (const std::length_error&) { rejected = true; }
   assert(rejected);
   rejected = false;
-  try { response_required("unknown",1,1,1,1,2,2,1); }
+  try { response_required("unknown",1,1,1,1,2,2,1,0); }
   catch (const std::invalid_argument&) { rejected = true; }
   assert(rejected);
   std::cout << arena_size << ' ' << work(1,1,1,1) << ' ' << response_size << ' '
-            << response_work("cc",1,1,1,1,2,2,1) << ' ' << inputs.size() << ' '
+            << response_work("cc",1,1,1,1,2,2,1,0) << ' ' << inputs.size() << ' '
             << outputs.size() << ' ' << kEquationHash << ' ' << kTriplesHash;
 #ifndef __CUDACC__
   Inputs values{};

@@ -18,6 +18,7 @@ from generativeqc_compiler.tensor.ad_program import transpose_program
 from generativeqc_compiler.tensor.program import Program
 
 from benchmarks._f12_cuda import cuda_runner
+from benchmarks._retention import raw_output_path
 from benchmarks.f12_molecular_pairs import factor_inputs, fock_plan, pair_plan
 
 source_plan = lru_cache(maxsize=8)(molecular_orbital_sources)
@@ -337,7 +338,7 @@ def main() -> None:
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--arch", required=True)
     parser.add_argument("--cache", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=raw_output_path)
     parser.add_argument(
         "--scope", choices=("sources", "energy-chain"), default="sources"
     )

@@ -154,7 +154,13 @@ struct ElectronInteractionSource {
   std::shared_ptr<void> owner;
 };
 }
-namespace generativeqc::cc { struct SolverOptions { std::size_t max_bytes=1024; }; }
+namespace generativeqc::cc {
+struct FixedCuspF12 {};
+struct SolverOptions { std::size_t max_bytes=1024; };
+}
+namespace generativeqc::molecule {
+inline std::size_t ao_count(const core::System&) { return 2; }
+}
 namespace generativeqc::scf {
 struct CudaRhfBucketPlan {
   CudaRhfBucketPlan() { ++plan_live; }

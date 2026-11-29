@@ -21,6 +21,8 @@ from generativeqc_compiler.common.compiler_cache import (
 )
 from generativeqc_compiler.integral.f12_contracted import emit_f12_df_contracted
 
+from benchmarks._retention import raw_output_path
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -307,7 +309,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=raw_output_path, required=True)
     parser.add_argument("--arch")
     parser.add_argument("--timing-repeats", type=int, default=1)
     args = parser.parse_args()

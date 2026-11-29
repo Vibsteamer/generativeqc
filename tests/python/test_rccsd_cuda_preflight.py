@@ -73,6 +73,7 @@ def test_all_problem_fields_rejected_before_cuda_owner(tmp_path: Path) -> None:
 
 
 PREFIX = r"""
+#include "cc/f12_fixed_cusp.hpp"
 #include "cc/solver.hpp"
 #include "cc/phase_observation.hpp"
 #include "denominators.hpp"

@@ -82,6 +82,9 @@ Plan plan(bool sharing, bool reduction, bool matrix, bool audit, bool retention,
   options.max_bytes = budget;
   const std::size_t o=2,v=3,q=5,n1=o*v,n2=n1*n1,vv=v*v;
   bool with_source=true, with_parameters=publication, parameters_admitted=false;
+  bool f12_active=false;
+  double f12_fixed_energy=0.0;
+  std::size_t f12_partial_blocks=0;
   std::array<double*,6> cuts{};
   std::array<std::size_t,6> cut_sizes{};
   generativeqc::cc::LambdaDiagnostic metrics;
@@ -255,6 +258,12 @@ struct Workspace{std::size_t workspace_bytes=512;};
 template<class Options> Workspace prepare_gmres(std::size_t,const Options&){return {};}
 }
 namespace runtime{std::mutex allocation_measurement_mutex;}
+namespace f12_cuda {
+inline std::size_t energy_partial_blocks(std::size_t n2) {
+  const auto needed = (n2 + 255) / 256;
+  return std::max<std::size_t>(1, std::min<std::size_t>(needed, 1024));
+}
+}
 void cuda_check(int code){if(code)throw std::runtime_error("CUDA failure");}
 int cudaMemGetInfo(std::size_t* available,std::size_t* total){*available=*total=1ULL<<30;return 0;}
 constexpr std::size_t kProviderAllowance=4096;

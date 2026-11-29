@@ -18,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
+from benchmarks._retention import raw_output_path
+
 
 def save(path: Path, value: dict) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
@@ -125,7 +127,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--component-executable", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=raw_output_path, required=True)
     parser.add_argument("--expected-components", type=int, default=6)
     args = parser.parse_args()
     fixture = json.loads((args.input_dir / "comparison_inputs.json").read_text())

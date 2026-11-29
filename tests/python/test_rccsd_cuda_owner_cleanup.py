@@ -271,6 +271,16 @@ void prepare_contractions(CudaState&,tensor::CudaContractionContext&,std::size_t
                           std::size_t,std::size_t&,std::size_t&) {}
 }
 }
+namespace f12_cuda {
+inline std::size_t energy_partial_blocks(std::size_t n2) {
+  const auto needed = (n2 + 255) / 256;
+  return std::max<std::size_t>(1, std::min<std::size_t>(needed, 1024));
+}
+inline void launch_prepare_constants(std::size_t, std::size_t, const double*, const double*,
+                                     const double*, double*, int*, cudaStream_t) {
+  throw std::logic_error("ownership test must not execute F12 kernel callback");
+}
+}
 std::size_t problem_host_bytes(const Problem&) { return 128; }
 std::uint64_t denominator_identity(const Problem&) { return 1; }
 """

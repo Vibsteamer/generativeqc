@@ -1423,6 +1423,7 @@ def test_m9_focal_cc_sources_passes_provider_shell_library_and_backend(
         coefficients=np.eye(obs, dtype=np.float64)[None, :, :],
         orbital_energies=eps[None, :],
         energy=-1.0,
+        frozen_frame=None,
         _pair_spin_indices=lambda req: (0, 0),
     )
     proj = types.SimpleNamespace(rank=1)

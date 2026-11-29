@@ -14,6 +14,7 @@ from generativeqc_compiler.common.compiler_cache import resolve_compiler_cache
 from generativeqc_compiler.mp2.f12_frame_response import frame_kernel_cotangent
 
 from benchmarks._f12_cuda import cuda_runner
+from benchmarks._retention import raw_output_path
 
 
 def bridge(
@@ -176,7 +177,7 @@ def main() -> None:
     parser.add_argument("--component-library", type=Path, required=True)
     parser.add_argument("--arch", required=True)
     parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=raw_output_path, required=True)
     args = parser.parse_args()
     from generativeqc._f12_cabs import CABSProjector, cabs_projector
 

@@ -32,6 +32,9 @@ struct System { bool df_supported=true; int electron_count=2; std::size_t nbf=2;
 namespace molecule {
 std::size_t ao_count(const core::System& system) { return system.nbf; }
 }
+namespace hf {
+struct PhysicalReference {};
+}
 namespace runtime {
 struct ExecutionContext {
   bool cuda=false;
@@ -105,7 +108,9 @@ RccsdNativeState execute_rccsd_prepared(runtime::ExecutionContext&,const core::S
                                       std::unique_ptr<scf::PreparedFockPlan>*, const core::System*,
                                       bool retain_df_response,
                                       const scf::cuda_execution::CudaDfSourcePolicy*,
-                                      scf::CudaRhfBucketPlan** reference_plan, bool df_mp2_mode, bool df_reference) {
+                                      scf::CudaRhfBucketPlan** reference_plan, bool df_mp2_mode, bool df_reference,
+                                      const std::shared_ptr<const hf::PhysicalReference>& = {},
+                                      std::size_t = 0, const cc::FixedCuspF12* = nullptr) {
   admitted_solver_scale=options.convergence.scale;
   admitted_q_batch=options.df_auxiliary_batch_limit;
   admitted_derived_denominators=options.derived_denominators;

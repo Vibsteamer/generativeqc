@@ -16,6 +16,7 @@ from generativeqc_compiler.tensor.ad_program import transpose_program
 from generativeqc_compiler.tensor.program import Program
 
 from benchmarks._f12_cuda import cuda_runner
+from benchmarks._retention import raw_output_path
 
 fock_plan = lru_cache(maxsize=8)(extended_df_fock)
 pair_plan = lru_cache(maxsize=16)(projected_f12_pair)
@@ -184,7 +185,7 @@ def main() -> None:
     p.add_argument("--arch", required=True)
     p.add_argument("--cache", type=Path, required=True)
     p.add_argument("--fixture", type=Path, required=True)
-    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--output", type=raw_output_path, required=True)
     args = p.parse_args()
     run, metrics = cuda_runner(args.arch, args.cache)
     rows = []

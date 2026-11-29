@@ -29,18 +29,25 @@ def _mk_basis(
     name: str,
     exps_h: tuple[float, ...],
     exps_o: tuple[float, ...] | None = None,
+    exps_o_p: tuple[float, ...] = (),
 ) -> BasisSet:
     elements = [
         ElementBasis(1, tuple(BasisShell(0, (e,), ((1.0,),)) for e in exps_h))
     ]
     if exps_o is not None:
-        elements.append(
-            ElementBasis(8, tuple(BasisShell(0, (e,), ((1.0,),)) for e in exps_o))
+        shells_o = tuple(BasisShell(0, (e,), ((1.0,),)) for e in exps_o) + tuple(
+            BasisShell(1, (e,), ((1.0,),)) for e in exps_o_p
         )
+        elements.append(ElementBasis(8, shells_o))
     return BasisSet(
         name,
         tuple(elements),
-        BasisProvenance("test", name, "uncontracted test basis", canonical_hash((exps_h, exps_o))),
+        BasisProvenance(
+            "test",
+            name,
+            "uncontracted test basis",
+            canonical_hash((exps_h, exps_o, exps_o_p)),
+        ),
         representation="spherical",
     )
 
@@ -193,7 +200,7 @@ def test_h2o_tplus_scaling_forces_streaming_parity(
     asym_weights: bool,
 ) -> None:
     shell = f12_host_shell()
-    obs = _mk_basis("obs", (1.5, 0.32), (18.0, 2.8, 0.55))
+    obs = _mk_basis("obs", (1.5, 0.32), (18.0, 2.8, 0.55), exps_o_p=(0.85,))
     cabs = _mk_basis("cabs", (0.11,), (0.15,))
     jk = _mk_basis("jk", (4.0, 0.9, 0.2), (24.0, 5.0, 1.2, 0.3))
     f12 = jk if mp2_mode == "coincident_jk_f12" else _mk_basis("f12", (5.0, 1.1, 0.25), (30.0, 6.0, 1.5, 0.35))
@@ -296,7 +303,7 @@ def test_h2o_low_order_to_tplus_scaling_upgrade_and_fd_oracle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     shell = f12_host_shell()
-    obs = _mk_basis("obs", (1.5, 0.32), (18.0, 2.8, 0.55))
+    obs = _mk_basis("obs", (1.5, 0.32), (18.0, 2.8, 0.55), exps_o_p=(0.85,))
     cabs = _mk_basis("cabs", (0.11,), (0.15,))
     jk = _mk_basis("jk", (4.0, 0.9, 0.2), (24.0, 5.0, 1.2, 0.3))
     f12 = _mk_basis("f12", (5.0, 1.1, 0.25), (30.0, 6.0, 1.5, 0.35))

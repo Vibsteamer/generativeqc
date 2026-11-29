@@ -8,6 +8,8 @@ import numpy as np
 from generativeqc._f12_focal_metric import _MetricInfo, metric_whitener
 from numpy.typing import ArrayLike
 
+from benchmarks._retention import raw_output_path
+
 
 def _inverse_cholesky_rejection(
     library: str | Path,
@@ -207,7 +209,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=raw_output_path)
     args = parser.parse_args()
     args.output.write_text(
         json.dumps(qualify_metric_whitener(args.library), indent=2, allow_nan=False)

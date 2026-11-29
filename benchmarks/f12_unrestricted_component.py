@@ -14,6 +14,7 @@ from generativeqc_compiler.mp2.f12_unrestricted import (
 from generativeqc_compiler.tensor import Program, transpose_program
 
 from benchmarks._f12_cuda import add_molecular_graph_budget, cuda_runner
+from benchmarks._retention import raw_output_path
 
 
 def check(
@@ -135,7 +136,7 @@ def main() -> None:
     parser.add_argument("--fixtures", type=Path, required=True)
     parser.add_argument("--arch", required=True)
     parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=raw_output_path, required=True)
     parser.add_argument(
         "--pairs-only",
         action="store_true",

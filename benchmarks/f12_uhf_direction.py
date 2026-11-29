@@ -14,6 +14,7 @@ from generativeqc._f12_spin_force import spin_source_force
 from generativeqc._f12_unrestricted import unrestricted_mp2_f12_source_pullback
 
 from benchmarks._f12_cuda import add_molecular_graph_budget, cuda_runner
+from benchmarks._retention import raw_output_path
 
 
 def _displacement_errors(force: float, points: list[dict]) -> list[float]:
@@ -90,7 +91,7 @@ def main() -> None:
     parser.add_argument("--component-library", required=True, type=Path)
     parser.add_argument("--cache", required=True, type=Path)
     parser.add_argument("--arch", required=True)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=raw_output_path)
     add_molecular_graph_budget(parser)
     args = parser.parse_args()
     run, metrics = cuda_runner(args.arch, args.cache, max_bytes=args.budget_mib << 20)
