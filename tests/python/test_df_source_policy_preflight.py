@@ -28,6 +28,7 @@ namespace probe {
 namespace core = generativeqc::core;
 namespace cc = generativeqc::cc;
 namespace molecule = generativeqc::molecule;
+namespace hf { struct PhysicalReference {}; }
 int rhf_calls = 0, source_calls = 0, allocations = 0;
 unsigned expected_math = 0;
 namespace runtime {
@@ -104,7 +105,9 @@ RccsdNativeState execute_rccsd_prepared(
     scf::PreparedFockPlan*, const std::vector<double>*, bool* warm_fallback,
     std::unique_ptr<scf::PreparedFockPlan>*, const core::System* auxiliary, bool retain_df_response,
     const scf::cuda_execution::CudaDfSourcePolicy* policy, scf::CudaRhfBucketPlan** plan,
-    bool df_mp2_mode, bool df_reference) {
+    bool df_mp2_mode, bool df_reference,
+    const std::shared_ptr<const hf::PhysicalReference>& = {},
+    std::size_t = 0, const cc::FixedCuspF12* = nullptr) {
   assert(plan == nullptr);
   assert(!df_mp2_mode && !df_reference);
   ++rhf_calls;
@@ -140,6 +143,7 @@ int main(int argc, char** argv) {
   const bool admitted = expected >= 0;
   expected_math = admitted ? unsigned(expected) : 0U;
   core::System orbital, auxiliary;
+  orbital.electron_count = 2;
   orbital.shells = {{0, unsigned(std::atoi(argv[3])), {{1.0, 1.0}}}};
   auxiliary.shells = {{0, unsigned(std::atoi(argv[4])), {{1.0, 1.0}}}};
   if (endpoint == "range" || endpoint == "export") {

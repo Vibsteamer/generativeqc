@@ -204,8 +204,8 @@ def repaired_source_hashes(
 
     # The independent-pair receipt predates #2269's cross-size CLI plumbing.
     # Reconstruct that exact later delta from its separately retained source
-    # patch. This binds current bytes; it does not requalify them using the old
-    # independent-pair GPU/library hashes or transfer its prototype timing.
+    # patch. This verifies the historical #2269 generator bytes without
+    # pinning today's live generator or transferring prototype timing.
     generator = "tools/generate_df_occupied_triples.py"
     measured = restored["remote/source/" + generator]
     assert (
@@ -232,15 +232,25 @@ def repaired_source_hashes(
     destination.write_bytes(measured)
     for options in (["--check"], []):
         subprocess.run(
-            [executable, "apply", *options, "--whitespace=error-all"],
+            [
+                executable,
+                "-c",
+                "core.autocrlf=false",
+                "apply",
+                *options,
+                "--whitespace=error-all",
+            ],
             input=generator_patch,
             cwd=source,
             check=True,
             capture_output=True,
         )
     current = destination.read_bytes()
-    assert current == (ROOT / generator).read_bytes()
-    result[generator] = hashlib.sha256(current).hexdigest()
+    digest = hashlib.sha256(current).hexdigest()
+    assert digest == (
+        "c00b7eaabf29c940cee8a210c320d5c8be60a288e8b26bd5ead565665d42f1d0"
+    )
+    result[generator] = digest
     return result
 
 
@@ -315,6 +325,9 @@ def test_publication_binds_measured_sources_and_reviewed_deltas_not_prototype_ti
     # historical proof is a fingerprint requirement on today's live owner.
     assert repaired_source_hashes["src/cc/df_triples_cuda.cu"] == (
         "c2a2e1878e4986853d6e8f0857609208b0b3c7bb9a9007b6871b9f4225a51b71"
+    )
+    assert repaired_source_hashes["tools/generate_df_occupied_triples.py"] == (
+        "c00b7eaabf29c940cee8a210c320d5c8be60a288e8b26bd5ead565665d42f1d0"
     )
 
     host = evidence["qualification"]["host"]

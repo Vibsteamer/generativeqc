@@ -68,9 +68,11 @@ void operator delete[](void* p, std::size_t) noexcept { allocation_probe::releas
 using cudaError_t = int;
 using cudaStream_t = void*;
 constexpr int cudaSuccess = 0, cudaStreamNonBlocking = 1, cudaMemcpyHostToDevice = 1;
+constexpr int cudaDevAttrMaxSharedMemoryPerBlockOptin = 97;
 namespace fake_cuda { unsigned allocations = 0, streams = 0; }
 int cudaGetDevice(int* device) { *device = 0; return cudaSuccess; }
 int cudaSetDevice(int) { return cudaSuccess; }
+int cudaDeviceGetAttribute(int* value, int, int) { *value = 99 * 1024; return cudaSuccess; }
 int cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned) {
   ++fake_cuda::streams;
   *stream = reinterpret_cast<void*>(1);
@@ -79,6 +81,9 @@ int cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned) {
 int cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 int cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
 int cudaMemcpy(void* dst, const void* src, std::size_t n, int) {
+  std::memcpy(dst, src, n); return cudaSuccess;
+}
+int cudaMemcpyAsync(void* dst, const void* src, std::size_t n, int, cudaStream_t) {
   std::memcpy(dst, src, n); return cudaSuccess;
 }
 int cudaMemsetAsync(void* dst, int value, std::size_t n, cudaStream_t) {

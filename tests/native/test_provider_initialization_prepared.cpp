@@ -69,6 +69,11 @@ std::unique_ptr<PreparedCalculation> prepare_calculation(core::ContextState&, co
   require(!dispersion && !dispersion_bytes, "legacy metadata factory received named dispersion");
   return std::make_unique<MetadataPlan>();
 }
+std::unique_ptr<PreparedCalculation> prepare_split_uccsd_calculation(
+    core::ContextState&, const core::System&, const generativeqc_method_descriptor&,
+    const core::System*, const core::System&) {
+  std::abort();
+}
 void prepare_calculation_with_provider_initialization_intent_into(
     core::ContextState& context, const core::System& system,
     const generativeqc_method_descriptor& descriptor, const core::System*,

@@ -13,6 +13,8 @@ from generativeqc_compiler.mp2.f12_pairs import (
     restricted_f12_pairs,
 )
 
+from benchmarks._retention import raw_output_path
+
 CASES = ("he", "h2", "h2_df", "water_df")
 FIXTURE = (
     Path(__file__).resolve().parents[1]
@@ -124,7 +126,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", required=True)
     parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=raw_output_path, required=True)
     args = parser.parse_args()
     from benchmarks._f12_cuda import cuda_runner
 

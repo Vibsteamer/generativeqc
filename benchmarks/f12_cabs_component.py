@@ -9,11 +9,13 @@ from pathlib import Path
 import numpy as np
 from generativeqc._f12_cabs import cabs_singles
 
+from benchmarks._retention import raw_output_path
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--component-library", type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=raw_output_path)
     args = parser.parse_args()
     lib = ctypes.CDLL(str(args.component_library)) if args.component_library else None
     path = (

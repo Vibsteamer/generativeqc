@@ -14,6 +14,7 @@ from generativeqc._f12_cabs import cabs_projector, cabs_singles
 from generativeqc_compiler.mp2.f12_frame_response import full_rank_cabs_cotangent
 
 from benchmarks._f12_cuda import add_molecular_graph_budget, cuda_runner
+from benchmarks._retention import raw_output_path
 from benchmarks.f12_ao_response import evaluate
 from benchmarks.f12_frame_response import bridge
 
@@ -232,7 +233,7 @@ def main() -> None:
     parser.add_argument("--component-library", required=True, type=Path)
     parser.add_argument("--arch", required=True)
     parser.add_argument("--cache", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=raw_output_path)
     add_molecular_graph_budget(parser)
     args = parser.parse_args()
     lib = ctypes.CDLL(str(args.component_library))

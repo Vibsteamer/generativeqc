@@ -12,6 +12,8 @@ import json
 import time
 from pathlib import Path
 
+from benchmarks._retention import raw_output_path
+
 import numpy as np
 from typing_extensions import Self
 
@@ -375,7 +377,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", required=True, type=Path)
     parser.add_argument("--session-library", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=raw_output_path)
     args = parser.parse_args()
     fixture = json.loads((args.input_dir / "reference.json").read_text())
     report = {"passed": False, "rows": []}

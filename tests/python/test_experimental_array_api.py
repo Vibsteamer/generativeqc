@@ -32,9 +32,11 @@ def test_experimental_package_keeps_array_surface_lazy() -> None:
                 import generativeqc.experimental as experimental
 
                 assert experimental.API_VERSION == 1
-                assert experimental.__all__ == ["API_VERSION", "array_api"]
+                assert experimental.__all__ == ["API_VERSION", "array_api", "f12_focal"]
                 assert "array_api" in dir(experimental)
+                assert "f12_focal" in dir(experimental)
                 assert "generativeqc.experimental.array_api" not in sys.modules
+                assert "generativeqc.experimental.f12_focal" not in sys.modules
                 assert not any(
                     name.startswith("generativeqc_compiler.array_api")
                     for name in sys.modules

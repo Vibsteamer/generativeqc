@@ -11,6 +11,7 @@ from generativeqc_compiler.mp2.f12_density_fitting import fitted_integral_block
 from generativeqc_compiler.tensor.ad_program import transpose_program
 
 from benchmarks._f12_cuda import cuda_runner
+from benchmarks._retention import raw_output_path
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests/reference_data/f12"
 
@@ -139,7 +140,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", required=True)
     parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=raw_output_path, required=True)
     args = parser.parse_args()
     run, metrics = cuda_runner(args.arch, args.cache)
     rows = []
