@@ -298,6 +298,20 @@ generativeqc_status execute_cuda_density_fitting_uhf_jk_item(
   return unavailable(nullptr, detail);
 }
 
+generativeqc_status execute_cuda_density_fitting_rhf_occupied_jk_item(
+    CudaDensityFittingJkPlan*, std::size_t, const std::vector<double>&, const std::vector<double>&,
+    std::size_t, std::vector<double>&, std::vector<double>&, std::string& detail, JkTermSelection) {
+  return unavailable(nullptr, detail);
+}
+
+generativeqc_status execute_cuda_density_fitting_uhf_occupied_jk_item(
+    CudaDensityFittingJkPlan*, std::size_t, const std::vector<double>&, const std::vector<double>&,
+    const std::vector<double>&, std::size_t, const std::vector<double>&, std::size_t,
+    std::vector<double>&, std::vector<double>&, std::vector<double>&, std::string& detail,
+    JkTermSelection) {
+  return unavailable(nullptr, detail);
+}
+
 generativeqc_status execute_cuda_density_fitting_rhf_jk_device(CudaDensityFittingJkPlan*,
                                                                const double*, double*, double*,
                                                                std::string& detail, JkTermSelection,

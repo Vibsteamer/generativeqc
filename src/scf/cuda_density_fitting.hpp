@@ -486,6 +486,23 @@ generativeqc_status execute_cuda_density_fitting_uhf_jk_item(
     std::vector<double>& alpha_exchange, std::vector<double>& beta_exchange, std::string& detail,
     JkTermSelection terms = {});
 
+/** Build one RHF J/K item using an occupied orbital factor C_occ (row-major nbf x rank)
+ * for K = 2*(B C_occ)(B C_occ)^T while preserving exact density-based J. */
+generativeqc_status execute_cuda_density_fitting_rhf_occupied_jk_item(
+    CudaDensityFittingJkPlan* plan, std::size_t system, const std::vector<double>& density,
+    const std::vector<double>& occupied_coefficients, std::size_t occupied_rank,
+    std::vector<double>& coulomb, std::vector<double>& exchange, std::string& detail,
+    JkTermSelection terms = {});
+
+/** UHF counterpart using row-major occupied orbital factors C_alpha (nbf x alpha_rank)
+ * and C_beta (nbf x beta_rank) for K_sigma = (B C_sigma)(B C_sigma)^T. */
+generativeqc_status execute_cuda_density_fitting_uhf_occupied_jk_item(
+    CudaDensityFittingJkPlan* plan, std::size_t system, const std::vector<double>& alpha_density,
+    const std::vector<double>& beta_density, const std::vector<double>& alpha_coefficients,
+    std::size_t alpha_rank, const std::vector<double>& beta_coefficients, std::size_t beta_rank,
+    std::vector<double>& coulomb, std::vector<double>& alpha_exchange,
+    std::vector<double>& beta_exchange, std::string& detail, JkTermSelection terms = {});
+
 /**
  * Execute one RHF DF J/K contraction directly from device-resident density
  * matrices.  No host transfer is performed; callers own all device pointers

@@ -842,6 +842,43 @@ DirectJkMatrices PreparedFockPlan::build(const std::vector<double>& density,
   return impl_->cpu_view ? impl_->cpu_view->build(density, beta)
                          : impl_->cuda_view->build(density, beta);
 }
+DirectJkMatrices PreparedFockPlan::build_occupied(const std::vector<double>& density,
+                                                  const std::vector<double>& alpha_occupied,
+                                                  std::size_t alpha_rank,
+                                                  const std::vector<double>& beta,
+                                                  const std::vector<double>& beta_occupied,
+                                                  std::size_t beta_rank) const {
+  const auto& spec = strategy().spec;
+  const bool df_coulomb = !spec.coulomb.present ||
+                          (spec.coulomb.approximation == FockApproximation::DensityFitted &&
+                           spec.coulomb.op == FockOperator::FullRange);
+  const bool df_exchange = spec.exchange.present &&
+                           spec.exchange.approximation == FockApproximation::DensityFitted &&
+                           spec.exchange.op == FockOperator::FullRange;
+  const std::size_t n = impl_->diagnostic.nbf;
+  const bool unrestricted = spec.spin == FockSpin::Unrestricted;
+  const bool valid_factors =
+      alpha_rank <= n && alpha_occupied.size() == n * alpha_rank &&
+      (!unrestricted || (beta_rank <= n && beta_occupied.size() == n * beta_rank));
+  if (impl_->external_builder || impl_->explicit_backend || !impl_->cuda_view || !impl_->cuda_df ||
+      !impl_->fitted || !df_coulomb || !df_exchange || !valid_factors) {
+    return build(density, beta);
+  }
+  DirectJkMatrices out;
+  out.nbf = n;
+  std::string detail;
+  const JkTermSelection terms{spec.coulomb.present, spec.exchange.present};
+  const generativeqc_status status =
+      unrestricted
+          ? execute_cuda_density_fitting_uhf_occupied_jk_item(
+                impl_->cuda_df.get(), 0, density, beta, alpha_occupied, alpha_rank, beta_occupied,
+                beta_rank, out.coulomb, out.exchange_alpha, out.exchange_beta, detail, terms)
+          : execute_cuda_density_fitting_rhf_occupied_jk_item(
+                impl_->cuda_df.get(), 0, density, alpha_occupied, alpha_rank, out.coulomb,
+                out.exchange_alpha, detail, terms);
+  checked(status, detail);
+  return out;
+}
 std::vector<double> PreparedFockPlan::energy_derivative(const std::vector<double>& density,
                                                         const std::vector<double>& beta) const {
   return impl_->cpu_view ? impl_->cpu_view->energy_derivative(density, beta)

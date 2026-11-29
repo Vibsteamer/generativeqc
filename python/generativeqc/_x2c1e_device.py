@@ -769,6 +769,198 @@ def df_mp2_correlation_weights(
     )
 
 
+def _overlap_only_cpu(
+    atoms: Sequence[Atom],
+    orbital_basis: BasisSet,
+    *,
+    charge: int,
+    multiplicity: int,
+) -> np.ndarray:
+    """Compute the AO overlap matrix on CPU without triggering ECP quadrature."""
+    from ._x2c1e import one_electron_integrals_cpu
+    from .basis import BasisSet, ElementBasis
+
+    if any(
+        orbital_basis.by_element[a.atomic_number].ecp_core_electrons for a in atoms
+    ):
+        stripped = BasisSet(
+            f"{orbital_basis.name}-noecp-overlap",
+            tuple(
+                ElementBasis(
+                    e.atomic_number,
+                    e.shells,
+                    ecp_core_electrons=0,
+                    ecp_data=None,
+                )
+                for e in orbital_basis.elements
+            ),
+            orbital_basis.provenance,
+            orbital_basis.representation,
+        )
+        # Overlap depends only on basis shells and geometry, never on charge/ECP.
+        total_z = sum(a.atomic_number for a in atoms)
+        s_mat, _, _ = one_electron_integrals_cpu(
+            atoms,
+            stripped,
+            x2c1e_mode="none",
+            charge=0,
+            multiplicity=1 + (total_z % 2),
+        )
+        return s_mat
+    s_mat, _, _ = one_electron_integrals_cpu(
+        atoms,
+        orbital_basis,
+        x2c1e_mode="none",
+        charge=charge,
+        multiplicity=multiplicity,
+    )
+    return s_mat
+
+
+def _idempotent_sad_seed(
+    atoms: Sequence[Atom],
+    orbital_basis: BasisSet,
+    jk_src: FocalCoulombSource,
+    nocc: tuple[int, int],
+    *,
+    unrestricted: bool,
+    charge: int,
+    multiplicity: int,
+) -> np.ndarray | None:
+    """Build a strictly idempotent SAD initial density (RHF: (n,n); UHF: (2,n,n)).
+
+    Each unique element's neutral-atom DF-HF density is solved on its diagonal block
+    of jk_src, then purified against the molecular overlap S via Lowdin natural
+    orbitals so D S D = scale * D to machine precision (satisfying strict_initial_density).
+    """
+    import scipy.linalg
+
+    from ._api_types import Atom as _Atom
+    from ._x2c1e import one_electron_integrals_cpu
+
+    nbf = jk_src.three_center.shape[1]
+    if nbf == 0:
+        return None
+    overlap = _overlap_only_cpu(
+        atoms, orbital_basis, charge=charge, multiplicity=multiplicity
+    )
+    spherical = orbital_basis.representation == "spherical"
+    slices: list[tuple[int, int, int, int]] = []
+    cur = 0
+    for atom in atoms:
+        eb = orbital_basis.by_element[atom.atomic_number]
+        cnt = sum(
+            (
+                (2 * sh.angular_momentum + 1)
+                if spherical
+                else ((sh.angular_momentum + 1) * (sh.angular_momentum + 2) // 2)
+            )
+            * len(sh.coefficients)
+            for sh in eb.shells
+        )
+        slices.append((cur, cur + cnt, atom.atomic_number, eb.ecp_core_electrons))
+        cur += cnt
+    if cur != nbf:
+        return None
+
+    w = jk_src.whitener
+    nrank = w.shape[0]
+    d_tot = np.zeros((nbf, nbf), dtype=np.float64)
+    atom_cache: dict[int, np.ndarray] = {}
+    for p0, p1, z, ecp_core in slices:
+        na_e = z - ecp_core
+        nb_a = p1 - p0
+        if na_e <= 0 or nb_a == 0:
+            continue
+        if z in atom_cache:
+            d_tot[p0:p1, p0:p1] = atom_cache[z]
+            continue
+        s_a, h_a, _ = one_electron_integrals_cpu(
+            [_Atom(z, (0.0, 0.0, 0.0))],
+            orbital_basis,
+            x2c1e_mode="none",
+            charge=0,
+            multiplicity=1 + (na_e % 2),
+        )
+        raw_a = np.ascontiguousarray(
+            jk_src.three_center[:, p0:p1, p0:p1].reshape(w.shape[1], nb_a * nb_a)
+        )
+        b_a_2d = w @ raw_a  # (nrank, nb_a * nb_a)
+        b_a = b_a_2d.reshape(nrank, nb_a, nb_a)
+        es, vs = scipy.linalg.eigh(s_a)
+        keep = es > 1e-12
+        xa = vs[:, keep] / np.sqrt(es[keep])
+        occ = np.zeros(xa.shape[1], dtype=np.float64)
+        d_a = np.zeros((nb_a, nb_a), dtype=np.float64)
+        c_a = np.zeros((nb_a, xa.shape[1]), dtype=np.float64)
+        for it in range(30):
+            if it == 0:
+                f_a = h_a
+            else:
+                vq = b_a_2d @ d_a.reshape(-1)
+                j_a = (vq @ b_a_2d).reshape(nb_a, nb_a)
+                w_occ = np.sqrt(np.maximum(occ, 0.0) * 0.5)
+                c_w = c_a * w_occ[None, :]
+                x_k = (b_a.reshape(nrank * nb_a, nb_a) @ c_w).reshape(nrank, nb_a, -1)
+                xk_2d = np.ascontiguousarray(x_k.transpose(1, 0, 2)).reshape(nb_a, -1)
+                k_a = xk_2d @ xk_2d.T
+                f_a = h_a + j_a - k_a
+            f_o = xa.T @ f_a @ xa
+            f_o = 0.5 * (f_o + f_o.T)
+            eps_a, co_a = scipy.linalg.eigh(f_o)
+            c_a = xa @ co_a
+            occ[:] = 0.0
+            rem = float(na_e)
+            idx = 0
+            nmo = len(eps_a)
+            while rem > 1e-12 and idx < nmo:
+                j = idx + 1
+                while j < nmo and abs(eps_a[j] - eps_a[idx]) < 1e-3:
+                    j += 1
+                deg = j - idx
+                cap = 2.0 * deg
+                if rem >= cap:
+                    occ[idx:j] = 2.0
+                    rem -= cap
+                else:
+                    occ[idx:j] = rem / deg
+                    rem = 0.0
+                idx = j
+            d_new = (c_a * occ[None, :]) @ c_a.T
+            if it > 0 and float(np.max(np.abs(d_new - d_a))) < 1e-5:
+                d_a = d_new
+                break
+            d_a = 0.5 * d_new + 0.5 * d_a if it > 0 else d_new
+        atom_cache[z] = d_a
+        d_tot[p0:p1, p0:p1] = d_a
+
+    # Lowdin natural-orbital purification -> strictly idempotent D_0 (D_0 S D_0 = scale * D_0).
+    evals_s, evecs_s = scipy.linalg.eigh(0.5 * (overlap + overlap.T))
+    keep = evals_s > 1e-12
+    n_orth = int(np.count_nonzero(keep))
+    na, nb = nocc
+    if n_orth < max(na, nb):
+        return None
+    v_keep = evecs_s[:, keep]
+    x_half = v_keep * np.sqrt(evals_s[keep])[None, :]
+    x_invhalf = v_keep / np.sqrt(evals_s[keep])[None, :]
+    p_sub = x_half.T @ d_tot @ x_half
+    p_sub = 0.5 * (p_sub + p_sub.T)
+    _, u_sub = scipy.linalg.eigh(p_sub)
+    if not unrestricted:
+        c_occ = x_invhalf @ u_sub[:, n_orth - na :]
+        d_rhf = 2.0 * (c_occ @ c_occ.T)
+        d_rhf = 0.5 * (d_rhf + d_rhf.T)
+        return np.ascontiguousarray(d_rhf, dtype=np.float64)
+    c_a = x_invhalf @ u_sub[:, n_orth - na :] if na > 0 else np.empty((nbf, 0))
+    c_b = x_invhalf @ u_sub[:, n_orth - nb :] if nb > 0 else np.empty((nbf, 0))
+    d_a = c_a @ c_a.T if na > 0 else np.zeros((nbf, nbf), dtype=np.float64)
+    d_b = c_b @ c_b.T if nb > 0 else np.zeros((nbf, nbf), dtype=np.float64)
+    d_a = 0.5 * (d_a + d_a.T)
+    d_b = 0.5 * (d_b + d_b.T)
+    return np.ascontiguousarray(np.stack((d_a, d_b), axis=0), dtype=np.float64)
+
+
 def _check_reference(
     ref: FocalReference,
     request: FocalRequest,
@@ -930,9 +1122,26 @@ def evaluate_delta_sr_device(
         mp2_src = jk_src if same_fit else mp2.obs(request, nbf)
         times["df_integrals_s"] = time.perf_counter() - start
 
+        sad_seed: np.ndarray | None = None
+        if nbf > 0:
+            try:
+                sad_seed = _idempotent_sad_seed(
+                    atoms,
+                    orbital_basis,
+                    jk_src,
+                    nocc,
+                    unrestricted=unrestricted,
+                    charge=charge,
+                    multiplicity=multiplicity,
+                )
+            except Exception:
+                sad_seed = None
+
         start = time.perf_counter()
         with _stage("NR DF-HF", scf=True):
-            ref_nr = df_reference(request, forces=False, budget_mib=budget)
+            ref_nr = df_reference(
+                request, forces=False, budget_mib=budget, initial_density=sad_seed
+            )
         counts["scf_solves"] += 1
         times["df_hf_nr_s"] = time.perf_counter() - start
         _check_reference(ref_nr, request, nocc, unrestricted)
@@ -988,10 +1197,15 @@ def evaluate_delta_sr_device(
         identity = _operator_identity(request, mode, speed_of_light, delta_h)
         operator = FocalOneElectronOperator(delta_h, identity)
         telemetry["operator_identity"] = identity.hex()
+        nr_seed = np.ascontiguousarray(ref_nr.density, dtype=np.float64)
         start = time.perf_counter()
         with _stage("SR DF-HF", scf=True):
             ref_sr = df_reference(
-                request, forces=False, budget_mib=budget, one_electron_operator=operator
+                request,
+                forces=False,
+                budget_mib=budget,
+                initial_density=nr_seed,
+                one_electron_operator=operator,
             )
         counts["scf_solves"] += 1
         times["df_hf_sr_s"] = time.perf_counter() - start

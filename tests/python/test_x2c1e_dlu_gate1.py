@@ -500,3 +500,93 @@ def test_delta_sr_device_cuda_binds_explicit_positive_budget(monkeypatch) -> Non
     assert observed["host_reference"] is False
     assert observed["budget_bytes"] == (4096 << 20)
     assert observed["library"] == Path("/fake/libfocal_shell_i.so")
+
+
+def test_df_reference_direct_initial_density_rhf_and_uhf_parity() -> None:
+    """df_reference(initial_density=...) seeds same-basis RHF and UHF directly without projection."""
+    from generativeqc._f12_focal_reference import FocalReferenceSeed, df_reference
+    from generativeqc._x2c1e_device import _request
+
+    for atoms, syms, mult, root_id in (
+        ([Atom(8, (0.0, 0.0, 0.0)), Atom(1, (0.0, 1.43, 1.11)), Atom(1, (0.0, -1.43, 1.11))], ["O", "H"], 1, "rhf"),
+        ([Atom(8, (0.0, 0.0, 0.0)), Atom(1, (0.0, 0.0, 1.832))], ["O", "H"], 2, "uhf"),
+    ):
+        orb = build_unc_x2c_basis_from_bse(syms, ae_basis_name="x2c-svpall")
+        jk = build_aux_basis_from_bse(syms, "jk_fit")
+        req = _request(
+            atoms, orb, jk, jk, unrestricted=(root_id == "uhf"), charge=0,
+            multiplicity=mult, correlation_space="all-active", backend="cpu_reference",
+        )
+        ref_cold = df_reference(req, forces=False, budget_mib=2048)
+        ref_warm = df_reference(
+            req, forces=False, budget_mib=2048, initial_density=ref_cold.density
+        )
+        assert abs(ref_warm.energy - ref_cold.energy) <= 1e-12
+        assert ref_warm.iterations <= 3
+
+        with pytest.raises(ValueError, match="initial_density"):
+            df_reference(req, forces=False, budget_mib=2048, initial_density=np.zeros((1, 1)))
+        for bad_dtype in (np.float32, np.int64, np.complex128):
+            with pytest.raises(ValueError, match="initial_density"):
+                df_reference(
+                    req, forces=False, budget_mib=2048,
+                    initial_density=ref_cold.density.astype(bad_dtype),
+                )
+        bad_nan = ref_cold.density.copy()
+        bad_nan.ravel()[0] = np.nan
+        with pytest.raises(ValueError, match="initial_density"):
+            df_reference(req, forces=False, budget_mib=2048, initial_density=bad_nan)
+        with pytest.raises(ValueError, match="either seed or initial_density"):
+            df_reference(
+                req, forces=False, budget_mib=2048,
+                seed=FocalReferenceSeed(req, ref_cold),
+                initial_density=ref_cold.density,
+            )
+
+
+def test_delta_sr_device_sad_and_nr_seeded_sr_parity() -> None:
+    """Device Delta-SR route seeds NR with idempotent SAD and SR with ref_nr.density."""
+    from pathlib import Path
+    import os
+    from generativeqc._f12_focal_molecular import MolecularFocalProvider
+    from generativeqc._x2c1e_device import DeltaSrDevice, _idempotent_sad_seed, _overlap_only_cpu, _request
+
+    shell_lib = os.environ.get("GENERATIVEQC_F12_SHELL_LIBRARY")
+    if not shell_lib or not Path(shell_lib).exists():
+        pytest.skip("requires built focal_shell_i host library")
+    prov = MolecularFocalProvider(shell_library=Path(shell_lib), budget_mib=2048)
+
+    atoms = [Atom(8, (0.0, 0.0, 0.0)), Atom(1, (0.0, 0.0, 1.832))]
+    orb = build_unc_x2c_basis_from_bse(["O", "H"], ae_basis_name="x2c-svpall")
+    jk = build_aux_basis_from_bse(["O", "H"], "jk_fit")
+    req = _request(
+        atoms, orb, jk, jk, unrestricted=True, charge=0, multiplicity=2,
+        correlation_space="frozen-core", backend="cpu_reference",
+    )
+    nbf = sum(
+        (2 * sh.angular_momentum + 1) * len(sh.coefficients)
+        for a in atoms
+        for sh in orb.by_element[a.atomic_number].shells
+    )
+    jk_src = prov._panel(req, "jk_fit", orbital_only=True).obs(req, nbf)
+    sad = _idempotent_sad_seed(
+        atoms, orb, jk_src, (5, 4), unrestricted=True, charge=0, multiplicity=2
+    )
+    assert sad is not None and sad.shape == (2, nbf, nbf)
+    s_mat = _overlap_only_cpu(atoms, orb, charge=0, multiplicity=2)
+    assert np.max(np.abs(sad[0] @ s_mat @ sad[0] - sad[0])) <= 1e-11
+    assert np.max(np.abs(sad[1] @ s_mat @ sad[1] - sad[1])) <= 1e-11
+
+    res_cpu = evaluate_delta_sr(
+        atoms, orb, jk, jk, charge=0, multiplicity=2, root_id="uhf",
+        correlation_space="frozen-core", forces=True, backend="cpu",
+    )
+    res_dev = evaluate_delta_sr(
+        atoms, orb, jk, jk, charge=0, multiplicity=2, root_id="uhf",
+        correlation_space="frozen-core", forces=True, backend="cuda",
+        device=DeltaSrDevice(provider=prov, focal_backend="cpu_reference"),
+    )
+    assert abs(res_dev.delta_sr_hf - res_cpu.delta_sr_hf) <= 1e-12
+    assert abs(res_dev.delta_sr_mp2 - res_cpu.delta_sr_mp2) <= 1e-12
+    assert np.max(np.abs(res_dev.delta_forces_mp2 - res_cpu.delta_forces_mp2)) <= 1e-10
+

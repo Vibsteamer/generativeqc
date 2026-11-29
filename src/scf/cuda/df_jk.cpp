@@ -415,6 +415,195 @@ generativeqc_status execute_cuda_density_fitting_uhf_jk_item(
              : cuda_failure(cuda_error, "finish bounded UHF CUDA DF item", detail);
 }
 
+generativeqc_status execute_cuda_density_fitting_rhf_occupied_jk_item(
+    CudaDensityFittingJkPlan* plan, std::size_t system, const std::vector<double>& density,
+    const std::vector<double>& occupied_coefficients, std::size_t occupied_rank,
+    std::vector<double>& coulomb, std::vector<double>& exchange, std::string& detail,
+    JkTermSelection terms) {
+  detail.clear();
+  coulomb.clear();
+  exchange.clear();
+  if (plan == nullptr || system >= plan->batch_size || density.size() != plan->matrix_elements ||
+      occupied_rank > plan->nbf || occupied_coefficients.size() != plan->nbf * occupied_rank ||
+      !finite_values(density) || !finite_values(occupied_coefficients)) {
+    detail = "CUDA DF occupied RHF item inputs are invalid";
+    return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+  }
+  if (!terms.coulomb && !terms.exchange) return GENERATIVEQC_STATUS_SUCCESS;
+  const std::size_t batch_bytes = plan->batch_size * plan->matrix_elements * sizeof(double);
+  const std::size_t item_bytes = plan->matrix_elements * sizeof(double);
+  cudaError_t cuda_error = cudaSetDevice(plan->device_id);
+  if (cuda_error != cudaSuccess) return cuda_failure(cuda_error, "select CUDA DF device", detail);
+  if (terms.coulomb) {
+    if (plan->batch_size > 1U) {
+      cuda_error = cudaMemsetAsync(plan->primary_density, 0, batch_bytes, plan->stream);
+    }
+    if (cuda_error == cudaSuccess) {
+      cuda_error = cudaMemcpyAsync(plan->primary_density + system * plan->matrix_elements,
+                                   density.data(), item_bytes, cudaMemcpyHostToDevice,
+                                   plan->stream);
+    }
+    if (cuda_error != cudaSuccess) {
+      return cuda_failure(cuda_error, "upload occupied RHF CUDA DF density", detail);
+    }
+  }
+  generativeqc_status status = terms.coulomb
+                                   ? build_coulomb(*plan, plan->primary_density, detail)
+                                   : GENERATIVEQC_STATUS_SUCCESS;
+  if (terms.exchange && status == GENERATIVEQC_STATUS_SUCCESS) {
+    double* staged = plan->exchange_density_column_major + system * plan->matrix_elements;
+    if (occupied_rank) {
+      cuda_error = cudaMemcpyAsync(staged, occupied_coefficients.data(),
+                                   occupied_coefficients.size() * sizeof(double),
+                                   cudaMemcpyHostToDevice, plan->stream);
+      if (cuda_error != cudaSuccess) {
+        return cuda_failure(cuda_error, "upload occupied RHF CUDA DF factor", detail);
+      }
+    }
+    status = build_occupied_exchange(*plan, system, occupied_rank ? staged : nullptr, occupied_rank,
+                                     false, 2.0, plan->alpha_exchange, detail);
+  }
+  if (status != GENERATIVEQC_STATUS_SUCCESS) return status;
+  try {
+    coulomb.resize(terms.coulomb ? plan->matrix_elements : 0);
+    exchange.resize(terms.exchange ? plan->matrix_elements : 0);
+  } catch (const std::bad_alloc&) {
+    detail = "host allocation for occupied RHF CUDA DF item failed";
+    return GENERATIVEQC_STATUS_OUT_OF_MEMORY;
+  }
+  const std::size_t offset_bytes = system * item_bytes;
+  if (terms.coulomb) {
+    cuda_error = cudaMemcpyAsync(
+        coulomb.data(), reinterpret_cast<const unsigned char*>(plan->coulomb) + offset_bytes,
+        item_bytes, cudaMemcpyDeviceToHost, plan->stream);
+  }
+  if (terms.exchange && cuda_error == cudaSuccess) {
+    cuda_error =
+        cudaMemcpyAsync(exchange.data(),
+                        reinterpret_cast<const unsigned char*>(plan->alpha_exchange) + offset_bytes,
+                        item_bytes, cudaMemcpyDeviceToHost, plan->stream);
+  }
+  if (cuda_error == cudaSuccess) cuda_error = cudaStreamSynchronize(plan->stream);
+  return cuda_error == cudaSuccess
+             ? GENERATIVEQC_STATUS_SUCCESS
+             : cuda_failure(cuda_error, "finish occupied RHF CUDA DF item", detail);
+}
+
+generativeqc_status execute_cuda_density_fitting_uhf_occupied_jk_item(
+    CudaDensityFittingJkPlan* plan, std::size_t system, const std::vector<double>& alpha_density,
+    const std::vector<double>& beta_density, const std::vector<double>& alpha_coefficients,
+    std::size_t alpha_rank, const std::vector<double>& beta_coefficients, std::size_t beta_rank,
+    std::vector<double>& coulomb, std::vector<double>& alpha_exchange,
+    std::vector<double>& beta_exchange, std::string& detail, JkTermSelection terms) {
+  detail.clear();
+  coulomb.clear();
+  alpha_exchange.clear();
+  beta_exchange.clear();
+  if (plan == nullptr || system >= plan->batch_size ||
+      alpha_density.size() != plan->matrix_elements ||
+      beta_density.size() != plan->matrix_elements || alpha_rank > plan->nbf ||
+      beta_rank > plan->nbf || alpha_coefficients.size() != plan->nbf * alpha_rank ||
+      beta_coefficients.size() != plan->nbf * beta_rank || !finite_values(alpha_density) ||
+      !finite_values(beta_density) || !finite_values(alpha_coefficients) ||
+      !finite_values(beta_coefficients)) {
+    detail = "CUDA DF occupied UHF item inputs are invalid";
+    return GENERATIVEQC_STATUS_INVALID_ARGUMENT;
+  }
+  if (!terms.coulomb && !terms.exchange) return GENERATIVEQC_STATUS_SUCCESS;
+  const std::size_t batch_elements = plan->batch_size * plan->matrix_elements;
+  const std::size_t batch_bytes = batch_elements * sizeof(double);
+  const std::size_t item_bytes = plan->matrix_elements * sizeof(double);
+  cudaError_t cuda_error = cudaSetDevice(plan->device_id);
+  if (cuda_error != cudaSuccess) return cuda_failure(cuda_error, "select CUDA DF device", detail);
+  if (terms.coulomb) {
+    if (plan->batch_size > 1U) {
+      cuda_error = cudaMemsetAsync(plan->primary_density, 0, batch_bytes, plan->stream);
+      if (cuda_error == cudaSuccess) {
+        cuda_error = cudaMemsetAsync(plan->secondary_density, 0, batch_bytes, plan->stream);
+      }
+    }
+    if (cuda_error == cudaSuccess) {
+      cuda_error =
+          cudaMemcpyAsync(plan->primary_density + system * plan->matrix_elements,
+                          alpha_density.data(), item_bytes, cudaMemcpyHostToDevice, plan->stream);
+    }
+    if (cuda_error == cudaSuccess) {
+      cuda_error =
+          cudaMemcpyAsync(plan->secondary_density + system * plan->matrix_elements,
+                          beta_density.data(), item_bytes, cudaMemcpyHostToDevice, plan->stream);
+    }
+    if (cuda_error != cudaSuccess) {
+      return cuda_failure(cuda_error, "upload occupied UHF CUDA DF densities", detail);
+    }
+    launch_sum_spin_density_kernel(blocks_for(batch_elements), kThreads, 0, plan->stream,
+                                   batch_elements, plan->primary_density, plan->secondary_density,
+                                   plan->total_density);
+    cuda_error = cudaPeekAtLastError();
+    if (cuda_error != cudaSuccess) {
+      return cuda_failure(cuda_error, "sum occupied UHF CUDA DF density", detail);
+    }
+  }
+  generativeqc_status status = terms.coulomb
+                                   ? build_coulomb(*plan, plan->total_density, detail)
+                                   : GENERATIVEQC_STATUS_SUCCESS;
+  double* staged = plan->exchange_density_column_major + system * plan->matrix_elements;
+  if (terms.exchange && status == GENERATIVEQC_STATUS_SUCCESS) {
+    if (alpha_rank) {
+      cuda_error = cudaMemcpyAsync(staged, alpha_coefficients.data(),
+                                   alpha_coefficients.size() * sizeof(double),
+                                   cudaMemcpyHostToDevice, plan->stream);
+      if (cuda_error != cudaSuccess) {
+        return cuda_failure(cuda_error, "upload occupied UHF CUDA DF alpha factor", detail);
+      }
+    }
+    status = build_occupied_exchange(*plan, system, alpha_rank ? staged : nullptr, alpha_rank,
+                                     false, 1.0, plan->alpha_exchange, detail);
+  }
+  if (terms.exchange && status == GENERATIVEQC_STATUS_SUCCESS) {
+    if (beta_rank) {
+      cuda_error = cudaMemcpyAsync(staged, beta_coefficients.data(),
+                                   beta_coefficients.size() * sizeof(double),
+                                   cudaMemcpyHostToDevice, plan->stream);
+      if (cuda_error != cudaSuccess) {
+        return cuda_failure(cuda_error, "upload occupied UHF CUDA DF beta factor", detail);
+      }
+    }
+    status = build_occupied_exchange(*plan, system, beta_rank ? staged : nullptr, beta_rank, false,
+                                     1.0, plan->beta_exchange, detail);
+  }
+  if (status != GENERATIVEQC_STATUS_SUCCESS) return status;
+  try {
+    coulomb.resize(terms.coulomb ? plan->matrix_elements : 0);
+    alpha_exchange.resize(terms.exchange ? plan->matrix_elements : 0);
+    beta_exchange.resize(terms.exchange ? plan->matrix_elements : 0);
+  } catch (const std::bad_alloc&) {
+    detail = "host allocation for occupied UHF CUDA DF item failed";
+    return GENERATIVEQC_STATUS_OUT_OF_MEMORY;
+  }
+  const std::size_t offset_bytes = system * item_bytes;
+  if (terms.coulomb) {
+    cuda_error = cudaMemcpyAsync(
+        coulomb.data(), reinterpret_cast<const unsigned char*>(plan->coulomb) + offset_bytes,
+        item_bytes, cudaMemcpyDeviceToHost, plan->stream);
+  }
+  if (terms.exchange && cuda_error == cudaSuccess) {
+    cuda_error =
+        cudaMemcpyAsync(alpha_exchange.data(),
+                        reinterpret_cast<const unsigned char*>(plan->alpha_exchange) + offset_bytes,
+                        item_bytes, cudaMemcpyDeviceToHost, plan->stream);
+  }
+  if (terms.exchange && cuda_error == cudaSuccess) {
+    cuda_error =
+        cudaMemcpyAsync(beta_exchange.data(),
+                        reinterpret_cast<const unsigned char*>(plan->beta_exchange) + offset_bytes,
+                        item_bytes, cudaMemcpyDeviceToHost, plan->stream);
+  }
+  if (cuda_error == cudaSuccess) cuda_error = cudaStreamSynchronize(plan->stream);
+  return cuda_error == cudaSuccess
+             ? GENERATIVEQC_STATUS_SUCCESS
+             : cuda_failure(cuda_error, "finish occupied UHF CUDA DF item", detail);
+}
+
 generativeqc_status execute_cuda_density_fitting_rhf_jk_device(
     CudaDensityFittingJkPlan* plan, const double* density, double* coulomb, double* exchange,
     std::string& detail, JkTermSelection terms, FockMatrixLayout density_layout) {
