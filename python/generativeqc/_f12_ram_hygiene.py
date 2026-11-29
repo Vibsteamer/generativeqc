@@ -6,10 +6,12 @@ import ctypes
 import gc
 import math
 import os
-from collections.abc import Callable, Iterator, Mapping
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -18,6 +20,7 @@ if TYPE_CHECKING:
     from generativeqc_compiler.tensor import Execution, Program
 
     from ._f12_focal_increment import FocalF12Increment, FocalF12Sources
+    from ._f12_focal_integral_sink import AuxiliaryTile
     from ._f12_focal_one_electron import FocalOneElectron
     from ._f12_focal_reference import FocalReference
     from ._f12_focal_tplus_sources import SpinOccupied
@@ -28,6 +31,13 @@ if TYPE_CHECKING:
 SINGLE_PANEL_STREAM_BYTES = 512 << 20
 F12_TOTAL_PANEL_STREAM_BYTES = 1536 << 20
 AO_CART_STREAM_THRESHOLD = 128_000_000
+# Largest auxiliary row tile of a streamed panel whose phase cannot hold whole
+# panels: about 15 tiles per [Q, ext, ext] operator at ha-D and 30 at ha-T on
+# the Br/I molecules. A host memory ceiling may plan smaller tiles.
+PANEL_ROW_TILE_BYTES = 1 << 30
+# Validation only: =1 reads every streamed panel that the direct kernels can
+# tile in row tiles, even where whole panels fit.
+PANEL_TILES_ENV = "GENERATIVEQC_F12_PANEL_TILES"
 
 STRICT_GPU_ONLY_ENV = "GENERATIVEQC_F12_STRICT_GPU_ONLY"
 
@@ -37,6 +47,9 @@ _ACTIVE_RAM_TRACES: ContextVar[tuple[list[dict[str, float | str]], ...]] = Conte
 )
 _ACTIVE_HYBRID_TRACES: ContextVar[tuple[list[dict[str, object]], ...]] = ContextVar(
     "_ACTIVE_HYBRID_TRACES", default=()
+)
+_ACTIVE_PANEL_PLANS: ContextVar[tuple[list[dict[str, object]], ...]] = ContextVar(
+    "_ACTIVE_PANEL_PLANS", default=()
 )
 
 
@@ -111,6 +124,388 @@ def should_stream_panel(
         or single_panel_bytes >= SINGLE_PANEL_STREAM_BYTES
         or est_panel_bytes >= F12_TOTAL_PANEL_STREAM_BYTES
     )
+
+
+@dataclass(frozen=True)
+class AuxiliaryRowStream:
+    """Whole-shell auxiliary row tiles of a streamed AO panel and their adjoints.
+
+    load(ao_name, tile) returns new writable AO operator rows [tile.rows, ext, ext]
+    on every call, which consumers may overwrite; sink(ao_name, tile, bar_rows)
+    consumes the same rows of that operator's AO adjoint. Tiles must cover the
+    fitting rows in order. Consumers then never hold a full [Q, ext, ext] panel or
+    adjoint; tile sizes bound their host transients.
+    """
+
+    tiles: tuple[AuxiliaryTile, ...]
+    load: Callable[[str, AuxiliaryTile], np.ndarray]
+    sink: Callable[[str, AuxiliaryTile, np.ndarray], None] | None = None
+
+    def check(self, rows: int) -> None:
+        stop = 0
+        for tile in self.tiles:
+            if tile.row_start != stop or tile.row_stop <= tile.row_start:
+                raise ValueError("auxiliary row tiles must cover the fitting rows in order")
+            stop = tile.row_stop
+        if stop != rows:
+            raise ValueError("auxiliary row tiles must cover the fitting rows in order")
+
+
+def streamed_panel_rows(
+    layout: Mapping[str, np.ndarray],
+    library: Path,
+    *,
+    host_reference: bool,
+    coulomb_only: bool,
+    budget_mib: int,
+    slater_normalization: str,
+    sink: Callable[[str, AuxiliaryTile, np.ndarray], None] | None = None,
+    max_bytes: int | None = None,
+) -> AuxiliaryRowStream | None:
+    """Row tiles of one streamed shell panel, or None when one tile or no direct kernel covers it.
+
+    Tiles hold at most max_bytes, by default PANEL_ROW_TILE_BYTES.
+    """
+    from ._f12_focal_integrals import auxiliary_tiles, forward_single_ao_operator
+
+    limit = PANEL_ROW_TILE_BYTES if max_bytes is None else max_bytes
+    tiles = auxiliary_tiles(layout, limit, library, host_reference=host_reference)
+    if len(tiles) < 2:
+        return None
+
+    def load(ao_name: str, tile: AuxiliaryTile) -> np.ndarray:
+        return forward_single_ao_operator(
+            layout,
+            library,
+            ao_name.removeprefix("ao_"),
+            host_reference=host_reference,
+            coulomb_only=coulomb_only,
+            budget_mib=budget_mib,
+            slater_normalization=slater_normalization,
+            tile=tile,
+        )
+
+    return AuxiliaryRowStream(tiles, load, sink)
+
+
+def _decimal(text: str) -> int | None:
+    """A size_t decimal as std::from_chars reads it: ASCII digits only, below 2**64."""
+    if not text.isascii() or not text.isdigit():
+        return None
+    value = int(text)
+    return value if value < 1 << 64 else None
+
+
+def _cgroup_mounts(proc: Path) -> dict[str, tuple[PurePosixPath, Path]]:
+    """Mount root and mount point of the unified and the v1 memory cgroup hierarchies."""
+    mounts: dict[str, tuple[PurePosixPath, Path]] = {}
+    try:
+        text = (proc / "self/mountinfo").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return mounts
+    for line in text.splitlines():
+        left, separator, right = line.partition(" - ")
+        fields, source = left.split(), right.split()
+        if not separator or len(fields) < 5 or len(source) < 3:
+            continue
+        root, point = (
+            re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+            for field in fields[3:5]
+        )
+        if source[0] == "cgroup2":
+            mounts.setdefault("unified", (PurePosixPath(root), Path(point)))
+        elif source[0] == "cgroup" and "memory" in source[2].split(","):
+            mounts.setdefault("memory", (PurePosixPath(root), Path(point)))
+    return mounts
+
+
+def host_memory_headroom_bytes(
+    proc: Path = Path("/proc"), cgroups: Path = Path("/sys/fs/cgroup")
+) -> int | None:
+    """Host RAM this process can still allocate, or None when it cannot be observed.
+
+    MemAvailable within the remaining limit of every visible memory cgroup
+    ancestor, so a job or container limit also binds its child processes. This is
+    the observation of runtime/host_cache_budget.hpp before that header takes its
+    cache share, which it reads as 0 when unobservable, except that
+    /proc/self/mountinfo locates each hierarchy: a container whose cgroup mount
+    root is its own cgroup observes that cgroup.
+    """
+    mounts = _cgroup_mounts(proc)
+    try:
+        available = None
+        for line in (proc / "meminfo").read_text(encoding="utf-8").splitlines():
+            fields = line.split()
+            if fields[:1] == ["MemAvailable:"]:
+                kib = _decimal(fields[1]) if len(fields) == 3 and fields[2] == "kB" else None
+                if kib is None or kib >= 1 << 54:
+                    return None
+                available = kib << 10
+                break
+        if available is None:
+            return None
+        found = False
+        for line in (proc / "self/cgroup").read_text(encoding="utf-8").splitlines():
+            first = line.find(":")
+            last = line.find(":", first + 1)
+            if first < 0 or last < 0:
+                return None
+            controllers = line[first + 1 : last]
+            unified = line[:first] == "0" and not controllers
+            if not unified and "memory" not in controllers.split(","):
+                continue
+            found = True
+            relative = PurePosixPath(line[last + 1 :])
+            if not relative.is_absolute() or ".." in relative.parts:
+                return None
+            mount = mounts.get("unified" if unified else "memory")
+            if mount is None:
+                root = Path(os.path.normpath(cgroups if unified else cgroups / "memory"))
+                inner = relative.parts[1:]
+            else:
+                if not relative.is_relative_to(mount[0]):
+                    return None
+                root = Path(os.path.normpath(mount[1]))
+                inner = relative.relative_to(mount[0]).parts
+            directory = Path(os.path.normpath(root.joinpath(*inner)))
+            if not directory.is_dir():
+                return None
+            limit_name, usage_name = (
+                ("memory.max", "memory.current")
+                if unified
+                else ("memory.limit_in_bytes", "memory.usage_in_bytes")
+            )
+            while True:
+                if (directory / limit_name).exists():
+                    limit_text = (directory / limit_name).read_text(encoding="utf-8").split()
+                    if not limit_text:
+                        return None
+                    if limit_text[0] != "max":
+                        usage_text = (directory / usage_name).read_text(encoding="utf-8").split()
+                        limit = _decimal(limit_text[0])
+                        used = _decimal(usage_text[0]) if usage_text else None
+                        if limit is None or used is None:
+                            return None
+                        available = min(available, max(0, limit - used))
+                if directory == root or directory == directory.parent:
+                    break
+                directory = directory.parent
+        return available if found else None
+    except (OSError, ValueError):
+        return None
+
+
+def _resident_bytes(proc: Path = Path("/proc")) -> int | None:
+    """VmRSS of this process, or None when it cannot be read."""
+    try:
+        for line in (proc / "self/status").read_text(encoding="utf-8").splitlines():
+            fields = line.split()
+            if fields[:1] == ["VmRSS:"] and len(fields) == 3 and fields[2] == "kB":
+                kib = _decimal(fields[1])
+                return None if kib is None else kib << 10
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+class HostMemoryCapacityError(MemoryError):
+    """A streamed F12 phase cannot keep its host memory growth below host_budget_mib.
+
+    need_bytes is the estimated growth of the phase with its narrowest schedule:
+    the widest fitting shell per row tile, or whole panels when the direct kernels
+    cannot read them in row tiles. Phases use at most 4/5 of the ceiling above the
+    resident set; resident_bytes is None when that set cannot be read.
+    """
+
+    def __init__(
+        self, phase: str, need_bytes: int, host_budget_mib: int, resident_bytes: int | None
+    ) -> None:
+        super().__init__(phase, need_bytes, host_budget_mib, resident_bytes)
+        self.phase = phase
+        self.need_bytes = need_bytes
+        self.host_budget_mib = host_budget_mib
+        self.resident_bytes = resident_bytes
+
+    def __str__(self) -> str:
+        need = -(-5 * self.need_bytes // 4) >> 20
+        if self.resident_bytes is None:
+            state = "the resident set of this process cannot be read"
+        else:
+            state = f"{self.resident_bytes >> 20} MiB is already resident"
+        return (
+            f"the streamed {self.phase} phase needs {need} MiB of host memory with its "
+            f"narrowest schedule, but host_budget_mib is {self.host_budget_mib} and {state}"
+        )
+
+
+@dataclass(frozen=True)
+class PanelPhaseFootprint:
+    """Upper estimates of the host bytes one streamed phase adds, by panel schedule.
+
+    whole has one whole [Q, ext, ext] panel live at a time. Row tiles of at most
+    t bytes add fixed + tile_copies * max(t, min_tile), where min_tile holds the
+    rows of the widest fitting shell; min_tile is None when the direct kernels
+    cannot read the panels in row tiles.
+    """
+
+    whole: int
+    fixed: int
+    min_tile: int | None
+    tile_copies: int = 2
+
+    def tiled(self, tile_bytes: int) -> int:
+        if self.min_tile is None:
+            raise ValueError("these panels cannot be read in row tiles")
+        return self.fixed + self.tile_copies * max(tile_bytes, self.min_tile)
+
+    @property
+    def narrowest(self) -> int:
+        """Growth with the narrowest schedule the panels allow."""
+        return self.whole if self.min_tile is None else min(self.whole, self.tiled(self.min_tile))
+
+
+def _occupied_rows(occupied: Sequence[int]) -> tuple[int, int]:
+    """Occupied rows of the pair data and of their cotangents: n and 2n for RHF, na + nb for UHF."""
+    if len(occupied) == 1:
+        return int(occupied[0]), 2 * int(occupied[0])
+    total = sum(int(n) for n in occupied)
+    return total, total
+
+
+def streamed_pair_footprint(
+    *, ext: int, q_f12: int, q_jk: int, obs: int, occupied: Sequence[int], widest_rows: int
+) -> PanelPhaseFootprint:
+    """Host growth of the streamed pair phase, whose widest fitting shell has widest_rows rows.
+
+    Beside one whole [Q, ext, ext] panel or two row tiles, the phase holds the
+    [Q_f12, occ, ext] half transforms and cotangents of the F12 operators, the
+    [Q_jk, occ, ext] JK factors and the [Q, obs, obs] blocks. On the closed-shell
+    Br/I molecules at ha-D and ha-T the whole estimate exceeds the measured growth
+    by 4-6%, and the estimate with 1 GiB tiles by 23-36%.
+    """
+    data, bar = _occupied_rows(occupied)
+    fixed = 8 * ext * (q_f12 * (7 * data + 8 * bar) + 3 * q_jk * data)
+    fixed += 10 * (q_f12 + q_jk) * obs * obs
+    return PanelPhaseFootprint(
+        whole=8 * max(q_f12, q_jk) * ext * ext + fixed,
+        fixed=fixed,
+        min_tile=8 * widest_rows * ext * ext,
+    )
+
+
+def streamed_singles_footprint(
+    *, ext: int, q_jk: int, obs: int, occupied: Sequence[int], widest_rows: int
+) -> PanelPhaseFootprint:
+    """Host growth of CABS singles with the streamed JK panel.
+
+    With the whole panel the native pullback returns the panel's weight beside the
+    panel, with the [Q_jk, occ, ext] half transforms, their cotangents and two
+    [Q_jk, obs, obs] blocks. Row tiles keep each spin's half transforms, fitted
+    factors and two cotangents beside the blocks. On the closed-shell Br/I
+    molecules the whole estimate exceeds the measured growth by 16-19%, and the
+    estimate with 1 GiB tiles by 51-52% at ha-D.
+    """
+    data, bar = _occupied_rows(occupied)
+    blocks = 16 * q_jk * obs * obs
+    return PanelPhaseFootprint(
+        whole=16 * q_jk * ext * ext + 32 * ext * q_jk * bar + blocks,
+        fixed=32 * ext * q_jk * data + blocks,
+        min_tile=8 * widest_rows * ext * ext,
+    )
+
+
+def plan_panel_rows(
+    phase: str,
+    footprint: PanelPhaseFootprint,
+    *,
+    host_budget_mib: int | None = None,
+    proc: Path = Path("/proc"),
+    cgroups: Path = Path("/sys/fs/cgroup"),
+) -> int | None:
+    """Row tile limit in bytes for the streamed panels of one phase, or None to keep them whole.
+
+    A phase may grow by 4/5 of the live host headroom and, with host_budget_mib,
+    of that ceiling above the resident set of this process. It keeps whole panels
+    when they fit; otherwise its tiles hold at most PANEL_ROW_TILE_BYTES and no
+    more than the tiled footprint allows. HostMemoryCapacityError rejects the
+    phase before its work when the narrowest schedule exceeds the ceiling or the
+    resident set cannot be read. The headroom only shapes the schedule: a phase
+    it cannot hold runs its narrowest tiles. Without either observation tiles
+    hold PANEL_ROW_TILE_BYTES. GENERATIVEQC_F12_PANEL_TILES=1 tiles every phase
+    whose panels allow it.
+    """
+    headroom = host_memory_headroom_bytes(proc, cgroups)
+    resident = _resident_bytes(proc)
+    ceiling = None
+    if host_budget_mib is not None:
+        if resident is None:
+            raise HostMemoryCapacityError(phase, footprint.narrowest, host_budget_mib, None)
+        ceiling = (host_budget_mib << 20) - resident
+    bounds = [bound for bound in (headroom, ceiling) if bound is not None]
+    allowed = min(bounds) if bounds else None
+    forced = os.environ.get(PANEL_TILES_ENV) == "1"
+    tile = None
+    need = footprint.whole
+    if footprint.min_tile is not None and (
+        forced or allowed is None or 5 * footprint.whole > 4 * allowed
+    ):
+        tile = PANEL_ROW_TILE_BYTES
+        if allowed is not None:
+            spare = 4 * allowed // 5 - footprint.fixed
+            tile = max(1, min(tile, spare // footprint.tile_copies))
+        need = footprint.tiled(tile)
+    if ceiling is not None and 5 * need > 4 * ceiling:
+        raise HostMemoryCapacityError(phase, need, host_budget_mib, resident)
+    plan: dict[str, object] = {
+        "phase": phase,
+        "schedule": "whole" if tile is None else "tiled",
+        "tile_bytes": tile,
+        "need_bytes": need,
+        "whole_bytes": footprint.whole,
+        "fixed_bytes": footprint.fixed,
+        "min_tile_bytes": footprint.min_tile,
+        "headroom_bytes": headroom,
+        "resident_bytes": resident,
+        "host_budget_mib": host_budget_mib,
+        "forced_tiles": forced,
+    }
+    for bucket in _ACTIVE_PANEL_PLANS.get():
+        bucket.append(plan)
+    record_ram_phase(f"{phase}_panels_{plan['schedule']}")
+    return tile
+
+
+def admit_panel_phases(
+    footprints: Mapping[str, PanelPhaseFootprint],
+    host_budget_mib: int,
+    *,
+    proc: Path = Path("/proc"),
+) -> None:
+    """Reject a host ceiling that the narrowest schedule of a streamed phase already exceeds.
+
+    Callers check before the work that precedes these phases, against the resident
+    set at the call; each phase plans its schedule again when it starts.
+    """
+    if not footprints:
+        return
+    release_host_memory()
+    resident = _resident_bytes(proc)
+    for phase, footprint in footprints.items():
+        need = footprint.narrowest
+        if resident is None or 5 * need > 4 * ((host_budget_mib << 20) - resident):
+            raise HostMemoryCapacityError(phase, need, host_budget_mib, resident)
+
+
+@contextmanager
+def capture_panel_plans() -> Iterator[list[dict[str, object]]]:
+    """Capture the schedule each streamed phase plans, with its estimates and observations."""
+    records: list[dict[str, object]] = []
+    _ACTIVE_PANEL_PLANS.set((*_ACTIVE_PANEL_PLANS.get(), records))
+    try:
+        yield records
+    finally:
+        cur = _ACTIVE_PANEL_PLANS.get()
+        _ACTIVE_PANEL_PLANS.set(tuple(bucket for bucket in cur if bucket is not records))
 
 
 def strict_gpu_only_enabled() -> bool:
@@ -294,6 +689,8 @@ def streamed_f12_increment(
     extra_obs_fock_seeds: Mapping[str, np.ndarray] | None = None,
     extra_obs_cbar: np.ndarray | None = None,
     shell_library: Path | str | ctypes.CDLL | None = None,
+    f12_rows: AuxiliaryRowStream | None = None,
+    jk_rows: AuxiliaryRowStream | None = None,
 ) -> FocalF12Increment:
     """Memory-bounded F12 increment with factorized JK-Fock forward/reverse.
 
@@ -301,7 +698,13 @@ def streamed_f12_increment(
     [q_jk, ext, ext] Fock-pullback cotangents by keeping only occupied-row
     [q_jk, occ, ext] factors plus 2D [nao, nao] Coulomb matrices between phases,
     and capturing the [q_jk, obs, obs] slice during JK forward so CPHF relaxation
-    never reloads the full [q_jk, ext, ext] AO panel.
+    never reloads the full [q_jk, ext, ext] AO panel. With f12_rows, streamed F12
+    operators are projected and pulled back one auxiliary tile at a time and their
+    AO adjoints go to f12_rows.sink in place of ao_bar_sink. With jk_rows, the JK
+    Fock phases read the streamed JK panel one auxiliary tile at a time, and the
+    JK AO weight goes to jk_rows.sink tile by tile instead of jkfit_weights. A
+    supplied [q_jk, obs, obs] slice gives the fitted density before the tiled JK
+    forward, which then reads each tile once.
     """
     from functools import partial
 
@@ -315,7 +718,12 @@ def streamed_f12_increment(
         run_coulomb_fit_fwd,
         run_coulomb_fit_rev,
     )
-    from ._f12_ext_fock_native import resolve_ext_fock_native
+    from ._f12_ext_fock_native import (
+        ext_fock_raw_bar_rows,
+        resolve_ext_fock_native,
+        tiled_ext_fock_forward,
+        tiled_ext_fock_reverse,
+    )
     from ._f12_focal_frame import canonical_pair_frame
     from ._f12_focal_increment import FocalF12Increment, relaxed_f12_source_weights
     from ._f12_focal_tplus_sources import checked_occupied_weights
@@ -402,6 +810,14 @@ def streamed_f12_increment(
     oa, ob, obs, ext, _ = space
     nao = len(one.overlap)
     qjk = len(jk.whitener)
+    if f12_rows is not None:
+        if f12_rows.sink is None or ao_bar_sink is not None or "__ao_loader__" not in ao:
+            raise ValueError("F12 row tiles replace ao_bar_sink for a streamed F12 panel")
+        f12_rows.check(len(f12.whitener))
+    if jk_rows is not None:
+        if jk_rows.sink is None or "__ao_loader__" not in panel:
+            raise ValueError("JK row tiles stream a streamed JK panel into their sink")
+        jk_rows.check(qjk)
     frozen = resolve_frozen_occupied(request, (oa, ob))
     fa, fb = frozen
     f12_weights_full = None
@@ -458,15 +874,18 @@ def streamed_f12_increment(
     coeffs_by_spin = {"alpha": c_alpha, "beta": c_beta}
     jk_whitener = np.ascontiguousarray(panel["metric_whitener"])
     jk_streaming = "__ao_loader__" in panel
-    ao_coul_jk = (
-        panel["__ao_loader__"]("ao_coulomb") if jk_streaming else panel["ao_coulomb"]
-    )
-    if jk_streaming and "__obs_coulomb__" not in panel:
-        panel["__obs_coulomb__"] = ao_coul_jk[:, :obs, :obs].copy()
 
     hcore_ao = np.ascontiguousarray(ao["hcore_ao"])
     fock: dict[str, np.ndarray] = {}
     used_ext_fock_aot = ext_fock_ops is not None and aomo_ops is not None
+    jk_tiled = jk_rows is not None and used_ext_fock_aot
+    ao_coul_jk = None
+    if not jk_tiled:
+        ao_coul_jk = (
+            panel["__ao_loader__"]("ao_coulomb") if jk_streaming else panel["ao_coulomb"]
+        )
+        if jk_streaming and "__obs_coulomb__" not in panel:
+            panel["__obs_coulomb__"] = ao_coul_jk[:, :obs, :obs].copy()
     ext_tile_q = max(1, min(qjk, (32 << 20) // max(1, nao * nao * 8)))
 
     # Variables populated by either the AOT ext-fock branch or the TensorIR fallback.
@@ -492,46 +911,76 @@ def streamed_f12_increment(
             if same_occ_frame
             else (np.ascontiguousarray(c_beta[:, :ob], dtype=np.float64) if ob > 0 else None)
         )
-        jk_contig_f64 = ao_coul_jk.flags.c_contiguous and ao_coul_jk.dtype == np.float64
+        if jk_tiled:
+            assert jk_rows is not None
+            obs_block = panel.get("__obs_coulomb__")
+            obs_rows = None if obs_block is not None else np.empty((qjk, obs, obs))
 
-        def _ext_half_fwd(occ_mat: np.ndarray) -> np.ndarray:
-            assert ext_fock_ops is not None
-            if jk_contig_f64:
-                return ext_fock_ops.half_fwd(ao_coul_jk, occ_mat)
-            out = np.empty((qjk, occ_mat.shape[1], nao), dtype=np.float64)
-            for q0 in range(0, qjk, ext_tile_q):
-                q1 = min(qjk, q0 + ext_tile_q)
-                out[q0:q1] = ext_fock_ops.half_fwd(ao_coul_jk[q0:q1], occ_mat)
-            return out
+            def _keep_obs_rows(tile: AuxiliaryTile, raw: np.ndarray) -> None:
+                assert obs_rows is not None
+                obs_rows[tile.rows] = raw[:, :obs, :obs]
 
-        R_a = _ext_half_fwd(occ_a) if oa > 0 and occ_a is not None else None
-        if ob == 0 or occ_b is None:
-            R_b = None
-        elif same_occ_frame:
-            R_b = R_a
-        else:
-            R_b = _ext_half_fwd(occ_b)
-
-        if oa == 0 and ob == 0:
-            D_a = D_b = None
-            K_a = np.zeros((nao, nao), dtype=np.float64)
-            K_b = np.zeros((nao, nao), dtype=np.float64)
-            rho_val = np.zeros(qjk, dtype=np.float64)
-        else:
-            D_a, D_b, K_a, K_b, rho_val = ext_fock_ops.fwd(
+            jk_factors = tiled_ext_fock_forward(
+                ext_fock_ops,
+                jk_rows.tiles,
+                partial(jk_rows.load, "ao_coulomb"),
                 jk_whitener,
-                occ_a if oa > 0 else np.empty((nao, 0), dtype=np.float64),
-                occ_b if ob > 0 else np.empty((nao, 0), dtype=np.float64),
-                R_a,
-                R_b,
+                nao,
+                occ_a if oa > 0 else None,
+                occ_b if ob > 0 else None,
                 same_occ_frame=same_occ_frame,
+                inspect=None if obs_rows is None else _keep_obs_rows,
+                obs_block=obs_block,
             )
-            if jk_contig_f64:
-                ext_fock_ops.j_fwd(ao_coul_jk, rho_val, j_ao)
-            else:
+            del obs_block
+            if obs_rows is not None:
+                panel["__obs_coulomb__"] = obs_rows
+            del obs_rows
+            R_a, R_b, D_a, D_b = jk_factors.R_a, jk_factors.R_b, jk_factors.D_a, jk_factors.D_b
+            K_a, K_b, rho_val, j_ao = jk_factors.K_a, jk_factors.K_b, jk_factors.rho, jk_factors.j
+            del jk_factors
+        else:
+            assert ao_coul_jk is not None
+            jk_contig_f64 = ao_coul_jk.flags.c_contiguous and ao_coul_jk.dtype == np.float64
+
+            def _ext_half_fwd(occ_mat: np.ndarray) -> np.ndarray:
+                assert ext_fock_ops is not None and ao_coul_jk is not None
+                if jk_contig_f64:
+                    return ext_fock_ops.half_fwd(ao_coul_jk, occ_mat)
+                out = np.empty((qjk, occ_mat.shape[1], nao), dtype=np.float64)
                 for q0 in range(0, qjk, ext_tile_q):
                     q1 = min(qjk, q0 + ext_tile_q)
-                    ext_fock_ops.j_fwd(ao_coul_jk[q0:q1], rho_val[q0:q1], j_ao)
+                    out[q0:q1] = ext_fock_ops.half_fwd(ao_coul_jk[q0:q1], occ_mat)
+                return out
+
+            R_a = _ext_half_fwd(occ_a) if oa > 0 and occ_a is not None else None
+            if ob == 0 or occ_b is None:
+                R_b = None
+            elif same_occ_frame:
+                R_b = R_a
+            else:
+                R_b = _ext_half_fwd(occ_b)
+
+            if oa == 0 and ob == 0:
+                D_a = D_b = None
+                K_a = np.zeros((nao, nao), dtype=np.float64)
+                K_b = np.zeros((nao, nao), dtype=np.float64)
+                rho_val = np.zeros(qjk, dtype=np.float64)
+            else:
+                D_a, D_b, K_a, K_b, rho_val = ext_fock_ops.fwd(
+                    jk_whitener,
+                    occ_a if oa > 0 else np.empty((nao, 0), dtype=np.float64),
+                    occ_b if ob > 0 else np.empty((nao, 0), dtype=np.float64),
+                    R_a,
+                    R_b,
+                    same_occ_frame=same_occ_frame,
+                )
+                if jk_contig_f64:
+                    ext_fock_ops.j_fwd(ao_coul_jk, rho_val, j_ao)
+                else:
+                    for q0 in range(0, qjk, ext_tile_q):
+                        q1 = min(qjk, q0 + ext_tile_q)
+                        ext_fock_ops.j_fwd(ao_coul_jk[q0:q1], rho_val[q0:q1], j_ao)
 
         if jk_streaming:
             del ao_coul_jk
@@ -653,7 +1102,14 @@ def streamed_f12_increment(
 
     # --- Phase 2: Streamed F12 pair projection ---
     data, _ = _orbital_sources(
-        space, ao, checked, None, projected=None, role="pairs", occupied_coulomb=True
+        space,
+        ao,
+        checked,
+        None,
+        projected=None,
+        role="pairs",
+        occupied_coulomb=True,
+        row_stream=f12_rows,
     )
     release_host_memory()
     record_ram_phase("after_f12_forward")
@@ -948,6 +1404,79 @@ def streamed_f12_increment(
                 tc_bars[spin] = None
 
         stream_this = f12_loader is not None and ao_name not in ao
+        if f12_rows is not None and stream_this:
+            # Phase 4a/4b per auxiliary tile: no full [Q, ext, ext] panel or adjoint exists.
+            c_targets = {
+                spin: (occ, np.zeros_like(c_alpha) if can_share_op else bars["coefficients_" + spin])
+                for spin, occ in op_rev_spins
+                if occ
+            }
+            for tile in f12_rows.tiles:
+                ao_rows = f12_rows.load(ao_name, tile)
+                for spin, (occ, c_target) in c_targets.items():
+                    seed_tc = tc_bars[spin]
+                    project_ao_operator_pullback_tiled(
+                        nao,
+                        ext,
+                        occ,
+                        tile.row_stop - tile.row_start,
+                        graph_field,
+                        graph_ao_name,
+                        coeffs_by_spin[spin],
+                        ao_rows,
+                        raw_bars[_f12_op_key(spin)][tile.rows],
+                        checked,
+                        bar_coefficients=c_target,
+                        bar_ao=None,
+                        seed_scale=op_seed_scale,
+                        three_center_bar=None if seed_tc is None else seed_tc[tile.rows],
+                        inputs_mode="coefficients",
+                    )
+                del ao_rows
+            if can_share_op and c_targets:
+                shared = c_targets["alpha"][1]
+                bars["coefficients_alpha"] += 0.5 * shared
+                bars["coefficients_beta"] += 0.5 * shared
+                del shared
+            del c_targets
+            release_host_memory()
+            for tile in f12_rows.tiles:
+                bar_rows = np.zeros((tile.row_stop - tile.row_start, nao, nao), dtype=np.float64)
+                for spin, occ in op_rev_spins:
+                    if occ == 0:
+                        continue
+                    seed_tc = tc_bars[spin]
+                    project_ao_operator_pullback_tiled(
+                        nao,
+                        ext,
+                        occ,
+                        tile.row_stop - tile.row_start,
+                        graph_field,
+                        graph_ao_name,
+                        coeffs_by_spin[spin],
+                        None,
+                        raw_bars[_f12_op_key(spin)][tile.rows],
+                        checked,
+                        bar_coefficients=None,
+                        bar_ao=bar_rows,
+                        seed_scale=op_seed_scale,
+                        three_center_bar=None if seed_tc is None else seed_tc[tile.rows],
+                        inputs_mode="ao",
+                    )
+                f12_rows.sink(ao_name, tile, bar_rows)
+                del bar_rows
+            del tc_bars
+            data.pop(ka, None)
+            data.pop(kb, None)
+            raw_bars.pop(ka, None)
+            raw_bars.pop(kb, None)
+            if op == "coulomb":
+                data.pop("source/fit_alpha", None)
+                data.pop("source/fit_beta", None)
+                raw_bars.pop("source/fit_alpha", None)
+                raw_bars.pop("source/fit_beta", None)
+            release_host_memory()
+            continue
         ao_mat = f12_loader(ao_name) if stream_this else ao[ao_name]
 
         # Phase 4a: compute bar_coefficients using ao_mat, then free ao_mat before bar_ao_mat
@@ -1065,22 +1594,51 @@ def streamed_f12_increment(
         k_seed_a = (-ao_fock_a + ao_exch_a) if oa > 0 else None
         k_seed_b = (-ao_fock_b + ao_exch_b) if ob > 0 else None
 
-        ao_coul_jk = (
-            panel["__ao_loader__"]("ao_coulomb") if jk_streaming else panel["ao_coulomb"]
-        )
-        jk_pb_contig = ao_coul_jk.flags.c_contiguous and ao_coul_jk.dtype == np.float64
-        if jk_pb_contig:
-            bar_rho = ext_fock_ops.j_rev(ao_coul_jk, bar_g)
-        else:
-            bar_rho = np.empty(qjk, dtype=np.float64)
-            for q0 in range(0, qjk, ext_tile_q):
-                q1 = min(qjk, q0 + ext_tile_q)
-                bar_rho[q0:q1] = ext_fock_ops.j_rev(ao_coul_jk[q0:q1], bar_g)
+        ao_coul_jk = None
+        if not jk_tiled:
+            ao_coul_jk = (
+                panel["__ao_loader__"]("ao_coulomb") if jk_streaming else panel["ao_coulomb"]
+            )
+            jk_pb_contig = ao_coul_jk.flags.c_contiguous and ao_coul_jk.dtype == np.float64
+            if jk_pb_contig:
+                bar_rho = ext_fock_ops.j_rev(ao_coul_jk, bar_g)
+            else:
+                bar_rho = np.empty(qjk, dtype=np.float64)
+                for q0 in range(0, qjk, ext_tile_q):
+                    q1 = min(qjk, q0 + ext_tile_q)
+                    bar_rho[q0:q1] = ext_fock_ops.j_rev(ao_coul_jk[q0:q1], bar_g)
 
         if oa == 0 and ob == 0:
             bar_R_a = bar_R_b = None
             jk_bar_metric = np.zeros((qjk, qjk), dtype=np.float64)
+        elif jk_tiled:
+            assert jk_rows is not None
+            bar_occ_a = np.zeros((nao, oa), dtype=np.float64) if oa > 0 else None
+            bar_occ_b = np.zeros((nao, ob), dtype=np.float64) if ob > 0 else None
+            bar_R_a, bar_R_b, jk_bar_metric = tiled_ext_fock_reverse(
+                ext_fock_ops,
+                jk_rows.tiles,
+                partial(jk_rows.load, "ao_coulomb"),
+                jk_whitener,
+                occ_a if oa > 0 else None,
+                occ_b if ob > 0 else None,
+                R_a,
+                R_b,
+                D_a,
+                D_b,
+                bar_g,
+                k_seed_a,
+                k_seed_b,
+                bar_occ_a,
+                bar_occ_b,
+            )
+            if bar_occ_a is not None:
+                jk_bar_c["alpha"][:, :oa] += bar_occ_a
+            if bar_occ_b is not None:
+                jk_bar_c["beta"][:, :ob] += bar_occ_b
+            del bar_occ_a, bar_occ_b
         else:
+            assert ao_coul_jk is not None
             bar_occ_a = np.zeros((nao, oa), dtype=np.float64) if oa > 0 else None
             bar_occ_b = np.zeros((nao, ob), dtype=np.float64) if ob > 0 else None
             bar_R_a, bar_R_b, jk_bar_metric = ext_fock_ops.rev(
@@ -1336,6 +1894,30 @@ def streamed_f12_increment(
 
     # --- Phase 5b: Materialize full [qjk, nao, nao] JK AO weight after CPHF buffers are freed ---
     obs_jk_ao = jk_w.pop("ao_coulomb")
+    if jk_tiled:
+        assert jk_rows is not None and jk_rows.sink is not None and ext_fock_ops is not None
+        assert rho_val is not None and bar_g is not None
+        for tile in jk_rows.tiles:
+            if oa == 0 and ob == 0:
+                bar_rows = np.zeros((tile.row_stop - tile.row_start, nao, nao), dtype=np.float64)
+            else:
+                bar_rows = ext_fock_raw_bar_rows(
+                    ext_fock_ops,
+                    tile.rows,
+                    nao,
+                    occ_a if oa > 0 else None,
+                    occ_b if ob > 0 else None,
+                    bar_R_a,
+                    bar_R_b,
+                    rho_val,
+                    bar_g,
+                )
+            bar_rows[:, :obs, :obs] += obs_jk_ao[tile.rows]
+            jk_rows.sink("ao_coulomb", tile, bar_rows)
+            del bar_rows
+        del obs_jk_ao, bar_R_a, bar_R_b
+        release_host_memory()
+        return FocalF12Increment(f12_energy, count, proj.rank, one_e_w, jk_w, f12_w)
     if used_ext_fock_aot:
         assert ext_fock_ops is not None and rho_val is not None and bar_g is not None
         bar_ao_coul_jk = np.empty((qjk, nao, nao), dtype=np.float64)
@@ -1391,6 +1973,12 @@ def streamed_f12_increment(
         del total_bar_occ_raw
     bar_ao_coul_jk[:, :obs, :obs] += obs_jk_ao
     del obs_jk_ao
-    jk_w["ao_coulomb"] = bar_ao_coul_jk
+    if jk_rows is not None:
+        assert jk_rows.sink is not None
+        for tile in jk_rows.tiles:
+            jk_rows.sink("ao_coulomb", tile, bar_ao_coul_jk[tile.rows])
+        del bar_ao_coul_jk
+    else:
+        jk_w["ao_coulomb"] = bar_ao_coul_jk
     release_host_memory()
     return FocalF12Increment(f12_energy, count, proj.rank, one_e_w, jk_w, f12_w)
