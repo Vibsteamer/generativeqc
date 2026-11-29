@@ -44,13 +44,20 @@ constexpr Size kDefaultChunkBudgetBytes = Size(1024) << 20;
 constexpr Size kDefaultPairBudgetBytes = Size(2560) << 20;
 constexpr Size kDefaultJkBudgetBytes = Size(2800) << 20;
 
+// cuBLAS operation workspace of every Delta-CV handle. Without one, split-K GEMMs
+// (small outputs over long inner dimensions) serialize and level-1 reductions can fail
+// with CUBLAS_STATUS_ALLOC_FAILED on CUDA 12.9.
+constexpr Size kCublasWorkspaceBytes = Size(4) << 20;
+
 [[maybe_unused]] inline Size effective_budget(Size budget_bytes, Size default_bytes) {
   return budget_bytes > 0 ? budget_bytes : default_bytes;
 }
 
-// All entry points keep two device int flags alongside their FP64 storage.
+// All entry points keep two device int flags and one cuBLAS workspace alongside their
+// FP64 storage.
 [[maybe_unused]] Size workspace_after_fixed(Size cap_bytes, Size fixed_doubles) {
-  const Size fixed = sat_add(sat_mul(fixed_doubles, sizeof(double)), 2 * sizeof(int));
+  const Size fixed = sat_add(sat_add(sat_mul(fixed_doubles, sizeof(double)), 2 * sizeof(int)),
+                             kCublasWorkspaceBytes);
   return fixed < cap_bytes ? cap_bytes - fixed : 0;
 }
 
@@ -632,20 +639,38 @@ struct CudaStream {
 
 struct CublasHandle {
   cublasHandle_t handle = nullptr;
+  void* workspace = nullptr;
   CublasHandle() = default;
   CublasHandle(const CublasHandle&) = delete;
   CublasHandle& operator=(const CublasHandle&) = delete;
   ~CublasHandle() {
     if (handle) cublasDestroy(handle);
+    if (workspace) cudaFree(workspace);
   }
+  // The workspace bytes are part of every admission (workspace_after_fixed).
   cublasStatus_t init(cudaStream_t stream) {
     cublasStatus_t s = cublasCreate(&handle);
     if (s != CUBLAS_STATUS_SUCCESS) return s;
+    // cublasSetStream resets the handle to the default workspace pool, so the
+    // budgeted workspace must be bound after it.
     s = cublasSetStream(handle, stream);
     if (s != CUBLAS_STATUS_SUCCESS) return s;
-    return cublasSetWorkspace(handle, nullptr, 0);
+    if (cudaMalloc(&workspace, kCublasWorkspaceBytes) != cudaSuccess) {
+      workspace = nullptr;
+      return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    return cublasSetWorkspace(handle, workspace, kCublasWorkspaceBytes);
   }
 };
+
+// 0 on success, kErrOom when the budgeted cuBLAS workspace cannot be allocated,
+// and 3 for any other CUDA or cuBLAS initialization failure.
+inline int init_stream_and_blas(CudaStream& cs, CublasHandle& ch) {
+  if (cs.init() != cudaSuccess) return 3;
+  const cublasStatus_t s = ch.init(cs.stream);
+  if (s == CUBLAS_STATUS_ALLOC_FAILED) return kErrOom;
+  return s == CUBLAS_STATUS_SUCCESS ? 0 : 3;
+}
 
 template <typename T>
 struct DeviceBuf {
@@ -2492,7 +2517,7 @@ int gqc_f12_cv_df_jk_fock_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -2627,7 +2652,7 @@ int gqc_f12_cv_mp2_factors_fwd_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -2739,7 +2764,7 @@ int gqc_f12_cv_mp2_factors_rev_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -2948,7 +2973,7 @@ int gqc_f12_cv_mp2_pairs_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -3207,7 +3232,7 @@ int gqc_f12_cv_jk_mo_fock_fwd_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -3468,7 +3493,7 @@ int gqc_f12_cv_jk_fock_pullback_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -3899,7 +3924,7 @@ int gqc_f12_cv_cphf_matvec_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 
@@ -4119,7 +4144,7 @@ int gqc_f12_cv_nuclear_source_weights_cuda(
 
   CudaStream cs;
   CublasHandle ch;
-  if (cs.init() != cudaSuccess || ch.init(cs.stream) != CUBLAS_STATUS_SUCCESS) return 3;
+  if (const int init_rc = init_stream_and_blas(cs, ch)) return init_rc;
   cudaStream_t s = cs.stream;
   cublasHandle_t h = ch.handle;
 

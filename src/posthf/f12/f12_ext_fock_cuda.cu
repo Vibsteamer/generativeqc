@@ -28,8 +28,14 @@ constexpr int kErrNonFinite = -4;
 constexpr int kErrOom = -5;
 constexpr int kErrInternal = -6;
 
-constexpr Size kVramTileBudgetBytes = Size(256) * 1024 * 1024;
-constexpr Size kVramCoreTotalBudgetBytes = Size(384) * 1024 * 1024;
+#ifndef GQC_SINK_HOST_REFERENCE
+// cuBLAS operation workspace owned by every CUDA entry's CublasHandle.
+constexpr Size kCublasWorkspaceBytes = Size(4) << 20;
+#else
+constexpr Size kCublasWorkspaceBytes = 0;
+#endif
+constexpr Size kVramTileBudgetBytes = (Size(256) * 1024 * 1024) - kCublasWorkspaceBytes;
+constexpr Size kVramCoreTotalBudgetBytes = (Size(384) * 1024 * 1024) - kCublasWorkspaceBytes;
 constexpr Size kVramTileBudgetDoubles = kVramTileBudgetBytes / sizeof(double);
 constexpr Size kVramCoreTotalBudgetDoubles = kVramCoreTotalBudgetBytes / sizeof(double);
 
@@ -277,16 +283,30 @@ struct DeviceBuffer {
 
 struct CublasHandle {
   cublasHandle_t handle = nullptr;
+  void* workspace = nullptr;
+  CublasHandle() = default;
+  CublasHandle(const CublasHandle&) = delete;
+  CublasHandle& operator=(const CublasHandle&) = delete;
   ~CublasHandle() {
     if (handle) cublasDestroy(handle);
+    if (workspace) cudaFree(workspace);
   }
   cublasStatus_t init() {
     const auto status = cublasCreate(&handle);
     if (status != CUBLAS_STATUS_SUCCESS) return status;
-    // These FP64 primitives accept exact-fit budgets; no uncharged BLAS operation workspace.
-    return cublasSetWorkspace(handle, nullptr, 0);
+    if (cudaMalloc(&workspace, kCublasWorkspaceBytes) != cudaSuccess) {
+      workspace = nullptr;
+      return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    return cublasSetWorkspace(handle, workspace, kCublasWorkspaceBytes);
   }
 };
+
+inline int init_cublas(CublasHandle& ch) {
+  const cublasStatus_t status = ch.init();
+  if (status == CUBLAS_STATUS_ALLOC_FAILED) return kErrOom;
+  return status == CUBLAS_STATUS_SUCCESS ? kOk : 1;
+}
 
 inline unsigned int grid_for(Size n, unsigned int block = 256) {
   return static_cast<unsigned int>((n + block - 1) / block);
@@ -603,7 +623,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_half_fwd)(int qt, int n, int o, const doub
     const int max_sub =
         static_cast<int>(std::min<Size>(Size(qt), (kVramTileBudgetDoubles - on) / per_q_doubles));
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     DeviceBuffer d_occ, d_raw, d_R;
     if (!d_occ.alloc(on) || !d_raw.alloc(Size(max_sub) * nn) || !d_R.alloc(Size(max_sub) * on)) {
@@ -695,7 +715,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_fwd)(int q, int n, int oa, int ob, int sam
     }
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     const Size chunk_budget_doubles = kVramCoreTotalBudgetDoubles - fixed_doubles;
 
@@ -782,7 +802,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_j_fwd)(int qt, int n, const double* raw_ti
     return kOk;
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
     const int nn_int = static_cast<int>(nn);
     const int max_sub =
         static_cast<int>(std::min<Size>(Size(qt), (kVramTileBudgetDoubles - nn) / per_q_doubles));
@@ -863,7 +883,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_congruence_rev)(int n, int ext, const doub
     return kOk;
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     DeviceBuffer d_C, d_F_in, d_F_sym, d_M_in, d_S, d_T, d_bar_F, d_bar_C;
     if (!d_C.alloc(ne) || !d_F_in.alloc(nn) || !d_F_sym.alloc(nn) || !d_M_in.alloc(ee) ||
@@ -959,7 +979,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_j_rev)(int qt, int n, const double* raw_ti
     return kOk;
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
     const int nn_int = static_cast<int>(nn);
     const int max_sub =
         static_cast<int>(std::min<Size>(Size(qt), (kVramTileBudgetDoubles - nn) / per_q_doubles));
@@ -1081,7 +1101,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_rev)(int q, int n, int oa, int ob, const d
     }
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     const Size chunk_budget_doubles = kVramCoreTotalBudgetDoubles - fixed_doubles;
 
@@ -1229,7 +1249,7 @@ int GQC_EXT_FOCK_SYM(gqc_f12_ext_fock_half_rev)(int qt, int n, int oa, int ob,
     }
 #else
     CublasHandle ch;
-    if (ch.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(ch)) return init_rc;
 
     const int nn_int = static_cast<int>(nn);
 

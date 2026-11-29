@@ -26,6 +26,16 @@ constexpr int kErrNonFinite = -2;
 constexpr int kErrOom = -5;
 constexpr int kErrInternal = -6;
 constexpr Size kDefaultBudgetBytes = Size(480) << 20;  // Leave >= 32 MiB headroom under 512 MiB.
+#ifndef GQC_SINK_HOST_REFERENCE
+// cuBLAS operation workspace owned by every CUDA entry's CublasGuard.
+constexpr Size kCublasWorkspaceBytes = Size(4) << 20;
+
+inline Size cublas_planning_budget(std::int64_t max_workspace_bytes) {
+  const Size budget =
+      (max_workspace_bytes > 0) ? static_cast<Size>(max_workspace_bytes) : kDefaultBudgetBytes;
+  return budget > kCublasWorkspaceBytes ? budget - kCublasWorkspaceBytes : Size(0);
+}
+#endif
 
 inline bool checked_mul(Size a, Size b, Size& out) {
   if (a != 0 && b > std::numeric_limits<Size>::max() / a) return false;
@@ -279,16 +289,30 @@ struct DeviceBuf {
 
 struct CublasGuard {
   cublasHandle_t handle = nullptr;
+  void* workspace = nullptr;
+  CublasGuard() = default;
+  CublasGuard(const CublasGuard&) = delete;
+  CublasGuard& operator=(const CublasGuard&) = delete;
   ~CublasGuard() {
     if (handle) cublasDestroy(handle);
+    if (workspace) cudaFree(workspace);
   }
   cublasStatus_t init() {
     const auto status = cublasCreate(&handle);
     if (status != CUBLAS_STATUS_SUCCESS) return status;
-    // These FP64 primitives accept exact-fit budgets; no uncharged BLAS operation workspace.
-    return cublasSetWorkspace(handle, nullptr, 0);
+    if (cudaMalloc(&workspace, kCublasWorkspaceBytes) != cudaSuccess) {
+      workspace = nullptr;
+      return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    return cublasSetWorkspace(handle, workspace, kCublasWorkspaceBytes);
   }
 };
+
+inline int init_cublas(CublasGuard& cg) {
+  const cublasStatus_t status = cg.init();
+  if (status == CUBLAS_STATUS_ALLOC_FAILED) return kErrOom;
+  return status == CUBLAS_STATUS_SUCCESS ? kOk : 1;
+}
 
 inline cublasStatus_t rm_gemm(cublasHandle_t h, bool trans_a, bool trans_b, int M, int N, int K,
                               double alpha, const double* A, int lda, const double* B, int ldb,
@@ -563,7 +587,14 @@ extern "C" int COULOMB_FIT_FWD_EXPORT(int aux, std::int64_t ncols, const double*
     Size total_elems = 0;
     if (!checked_mul(Size(aux), static_cast<Size>(ncols), total_elems)) return kErrInvalidArg;
 
+#ifdef GQC_SINK_HOST_REFERENCE
     const int chunk_cols = compute_chunk_cols(aux, ncols, 1, 2, max_workspace_bytes);
+#else
+    const Size plan_budget = cublas_planning_budget(max_workspace_bytes);
+    if (plan_budget == 0) return kErrOom;
+    const int chunk_cols =
+        compute_chunk_cols(aux, ncols, 1, 2, static_cast<std::int64_t>(plan_budget));
+#endif
     if (chunk_cols <= 0) return kErrOom;
     const bool single_chunk = (chunk_cols == ncols);
 
@@ -590,7 +621,7 @@ extern "C" int COULOMB_FIT_FWD_EXPORT(int aux, std::int64_t ncols, const double*
     }
 #else
     CublasGuard cg;
-    if (cg.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(cg)) return init_rc;
     cublasHandle_t h = cg.handle;
 
     const Size aa = Size(aux) * aux;
@@ -663,7 +694,14 @@ extern "C" int COULOMB_FIT_REV_EXPORT(int aux, std::int64_t ncols, const double*
 
     const bool has_fit = (fit_precomputed != nullptr);
     const int chunk_bufs = has_fit ? 2 : 3;
+#ifdef GQC_SINK_HOST_REFERENCE
     const int chunk_cols = compute_chunk_cols(aux, ncols, 2, chunk_bufs, max_workspace_bytes);
+#else
+    const Size plan_budget = cublas_planning_budget(max_workspace_bytes);
+    if (plan_budget == 0) return kErrOom;
+    const int chunk_cols =
+        compute_chunk_cols(aux, ncols, 2, chunk_bufs, static_cast<std::int64_t>(plan_budget));
+#endif
     if (chunk_cols <= 0) return kErrOom;
     const bool single_chunk = (chunk_cols == ncols);
 
@@ -727,7 +765,7 @@ extern "C" int COULOMB_FIT_REV_EXPORT(int aux, std::int64_t ncols, const double*
     }
 #else
     CublasGuard cg;
-    if (cg.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(cg)) return init_rc;
     cublasHandle_t h = cg.handle;
 
     const Size chunk_elems = Size(aux) * chunk_cols;
@@ -882,8 +920,13 @@ extern "C" int FIXED_PAIR_SOURCES_EXPORT(
     const Size vv = Size(nv_l) * nv_r;
     const double norm = same_spin ? 0.5 : 1.0;
 
+#ifdef GQC_SINK_HOST_REFERENCE
     const Size budget =
         (max_workspace_bytes > 0) ? static_cast<Size>(max_workspace_bytes) : kDefaultBudgetBytes;
+#else
+    const Size budget = cublas_planning_budget(max_workspace_bytes);
+    if (budget == 0) return kErrOom;
+#endif
     if (!fixed_pair_sources_fits_budget(same_spin, compute_wc, compute_quad, nact_l, nact_r, obs,
                                         ext, aux, nv_l, nv_r, budget)) {
       return kErrOom;
@@ -1116,7 +1159,7 @@ extern "C" int FIXED_PAIR_SOURCES_EXPORT(
     energies_out[2] = e_x;
 #else
     CublasGuard cg;
-    if (cg.init() != CUBLAS_STATUS_SUCCESS) return 1;
+    if (const int init_rc = init_cublas(cg)) return init_rc;
     cublasHandle_t h = cg.handle;
 
     // Stage 0: prefactor operator residuals K_op_r and F_oo-mixed tensors on GPU (bounded VRAM).

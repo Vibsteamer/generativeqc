@@ -3038,6 +3038,16 @@ int eval_uhf_opp_spin_channel_response_host(
 
 #else
 
+// cuBLAS selects split-K and reduction kernels for the small-output, long-K pair
+// products only when its handle owns a workspace. Every CUDA entry charges this
+// pool to the caller's device budget and plans its own buffers from the rest.
+constexpr Size kCublasWorkspaceBytes = Size(4) << 20;
+
+inline Size cublas_planning_budget(Size bytes) {
+  const Size budget = effective_device_budget(bytes);
+  return budget > kCublasWorkspaceBytes ? budget - kCublasWorkspaceBytes : 0;
+}
+
 // The preflight plans the minimum viable schedule. Also meter actual live allocations
 // so changes in a helper cannot overrun the caller's cap. Calls on other threads and
 // nested native calls have independent ownership. CUDA driver/context memory is shared.
@@ -3089,8 +3099,11 @@ template <typename T> struct WorkspaceBuffer {
 using DeviceBuf = WorkspaceBuffer<double>;
 using DeviceIntBuf = WorkspaceBuffer<int>;
 
+// Construct after the entry's DeviceWorkspace: the cuBLAS pool is metered there and is
+// released only after the handle that borrows it is destroyed.
 struct CublasGuard {
   cublasHandle_t handle = nullptr;
+  WorkspaceBuffer<unsigned char> workspace;
   CublasGuard() = default;
   CublasGuard(const CublasGuard&) = delete;
   CublasGuard& operator=(const CublasGuard&) = delete;
@@ -3100,8 +3113,8 @@ struct CublasGuard {
   cublasStatus_t init() {
     const auto status = cublasCreate(&handle);
     if (status != CUBLAS_STATUS_SUCCESS) return status;
-    // These FP64 primitives accept exact-fit budgets; no uncharged BLAS operation workspace.
-    return cublasSetWorkspace(handle, nullptr, 0);
+    if (workspace.alloc(kCublasWorkspaceBytes) != cudaSuccess) return CUBLAS_STATUS_ALLOC_FAILED;
+    return cublasSetWorkspace(handle, workspace.ptr, kCublasWorkspaceBytes);
   }
 };
 
@@ -9785,7 +9798,7 @@ int gqc_f12_ordinary_df_mp2_cuda(
 
   // Hard VRAM budget caps: pre-check minimum streaming working set BEFORE allocating,
   // and size optional triangular caches strictly from remaining budget headroom.
-  const Size eff_budget = effective_device_budget(budget_bytes);
+  const Size eff_budget = cublas_planning_budget(budget_bytes);
   const auto rem_cap = [](Size budget, Size used, Size max_cap) -> Size {
     return (budget > used) ? std::min<Size>(budget - used, max_cap) : 0;
   };
@@ -10335,7 +10348,7 @@ int gqc_f12_mp2_pair_response_cuda(
     const Size req_device_bytes = estimate_mp2_pair_response_device_bytes(
         rhf_spatial, include_f12, include_ordinary, pair_f12_out != nullptr,
         pair_ord_out != nullptr, bar_cross_overlap != nullptr, oa, ob, fa, fb, obs, ext, aux);
-    if (req_device_bytes > effective_device_budget(budget_bytes)) {
+    if (req_device_bytes > cublas_planning_budget(budget_bytes)) {
       return kErrBudgetExceeded;
     }
   }
@@ -11248,7 +11261,7 @@ int gqc_f12_mp2_pair_energies_cuda(
   }
 
   // The effective cap bounds allocations; the target controls multi-pair batching.
-  const Size eff_budget = effective_device_budget(budget_bytes);
+  const Size eff_budget = cublas_planning_budget(budget_bytes);
   const Size req_device_bytes = estimate_mp2_pair_energies_device_bytes(
       rhf_spatial, include_ordinary, has_occ_weights, pair_f12_out != nullptr,
       pair_ord_out != nullptr, oa, ob, fa, fb, obs, ext, aux);
