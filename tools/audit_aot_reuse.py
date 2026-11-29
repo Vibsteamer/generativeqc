@@ -29,8 +29,10 @@ from generativeqc_compiler.integral.df_rys_shell import (
     shell_rys_roots,
 )
 from generativeqc_compiler.integral.df_shell_derivatives import (
+    SCALAR_DOMAINS,
     SUPPORTED_SHELL_CLASSES,
     axis_cache_layout,
+    shell_scalar_domain,
     shell_schedule,
 )
 from generativeqc_compiler.method.ks_execution import compile_ks_execution_plan
@@ -51,6 +53,14 @@ from generativeqc_compiler.xc.geometry_cuda import emit_geometry_cuda
 
 def _sha(source: str) -> str:
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+# Axis-moment admission of each generated shell scalar namespace.
+AXIS_DOMAIN_OPTIONS: dict[str, dict[str, Any]] = {
+    "f": {},
+    "g": {"auxiliary_g_derivative": True},
+    "h": {"auxiliary_h_derivative": True, "maximum_orbital": 4},
+}
 
 
 def stationary_census() -> dict[str, Any]:
@@ -121,18 +131,20 @@ def stationary_census() -> dict[str, Any]:
 def df_census() -> dict[str, Any]:
     """Count reused axis polynomials while retaining every actual shell layout."""
     records = []
-    powers: set[tuple[int, int, int]] = set()
+    powers: set[tuple[str, tuple[int, int, int]]] = set()
     requests = 0
     for angular in SUPPORTED_SHELL_CLASSES:
+        domain = shell_scalar_domain(angular)
         layout, size = axis_cache_layout(angular)
         requests += len(layout)
-        powers.update(layout)
+        powers.update((domain, power) for power in layout)
         components = 1
         for degree in angular:
             components *= (degree + 1) * (degree + 2) // 2
         records.append(
             {
                 "angular": angular,
+                "scalar_domain": SCALAR_DOMAINS[domain],
                 "components": components,
                 "axis_entries": len(layout),
                 "axis_coefficients": size,
@@ -154,10 +166,10 @@ def df_census() -> dict[str, Any]:
             }
         )
     polynomials = []
-    for power in sorted(powers):
-        # Domain admission differs at auxiliary g, even though coefficients
-        # continue to use the same Gaussian-moment algebra.
-        graph, roots = axis_polynomial(*power, auxiliary_g_derivative=power[2] == 4)
+    for domain, power in sorted(powers):
+        # Each unit evaluates its powers in its own generated namespace; the
+        # domains share Gaussian-moment algebra but differ in admission.
+        graph, roots = axis_polynomial(*power, **AXIS_DOMAIN_OPTIONS[domain])
         emitter = CudaEmitter(graph, {}, scalar_type="double")
         emitter.emit(roots)
         expression = "\n".join(
@@ -165,6 +177,7 @@ def df_census() -> dict[str, Any]:
         )
         polynomials.append(
             {
+                "scalar_domain": SCALAR_DOMAINS[domain],
                 "powers": power,
                 "coefficients": len(roots),
                 "expression_sha256": _sha(expression),

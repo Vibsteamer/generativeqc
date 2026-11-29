@@ -143,9 +143,12 @@ def test_class_local_math_change_does_not_invalidate_neighbors(
     }
 
 
-@pytest.mark.parametrize("classes", [[], [(4, 0, 0)], [(0, 0)], [(0, 0, 0)] * 2])
+@pytest.mark.parametrize(
+    "classes",
+    [[], [(5, 0, 0)], [(0, 5, 0)], [(0, 0, 6)], [(0, 0)], [(0, 0, 0)] * 2],
+)
 def test_invalid_subsets_are_rejected(classes: typing.Any) -> None:
-    with pytest.raises(ValueError, match="supported orbital s/p/d/f"):
+    with pytest.raises(ValueError, match="supported orbital s/p/d/f/g"):
         select_shell_classes(classes)
 
 

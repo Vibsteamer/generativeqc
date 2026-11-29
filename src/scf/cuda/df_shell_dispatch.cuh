@@ -24,12 +24,15 @@ struct DfShellLaunch {
   double range_omega = 0;
 };
 
-/** Every generated angular class provides the same three public launch forms. */
+/** Every generated angular class provides the same three public launch forms.
+ * dynamic_shared_bytes is the class's exact opt-in request, zero when every
+ * schedule fits static storage; callers compare it with the selected device. */
 struct DfShellDispatch {
   cudaError_t (*panel)(DfShellBasisView, DfShellBasisView, const DfShellLaunch&);
   cudaError_t (*group)(DfShellBasisView, DfShellBasisView, DfShellBasisView, bool,
                        const DfShellLaunch&);
   cudaError_t (*packets)(std::span<const DfShellBasisView>, std::span<const DfShellBasisView>,
                          const DfShellLaunch&);
+  std::size_t dynamic_shared_bytes;
 };
 }  // namespace generativeqc::scf

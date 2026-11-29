@@ -60,17 +60,33 @@ void report_work(DfShellDiagnostics* diagnostics, unsigned row, std::size_t pa, 
     diagnostics->observer(A, B, C, pa, pb, pc, totals, diagnostics->observer_context);
 }
 
+/** Opt a dynamic-storage kernel in to its exact request before any launch or
+ * occupancy query. The owner has already compared that request with the
+ * device's per-block maximum; static schedules request no dynamic storage. */
+template <unsigned A, unsigned B, unsigned C, unsigned Variant, bool Rys, class Kernel>
+cudaError_t admit_shell_storage(Kernel kernel) {
+  constexpr auto bytes = ShellStorage<A, B, C, Variant, Rys>::dynamic_bytes;
+  if constexpr (bytes == 0)
+    return cudaSuccess;
+  else
+    return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                static_cast<int>(bytes));
+}
+
 /** Resource values are maxima within an operation, not sums over its launches. */
 template <unsigned A, unsigned B, unsigned C, unsigned Variant, bool Rys = false,
           bool Screening = false, class Kernel>
 cudaError_t profile_resources(Kernel kernel) {
   using Schedule = generated::Schedule<A, B, C, Variant>;
+  constexpr auto dynamic_bytes = ShellStorage<A, B, C, Variant, Rys>::dynamic_bytes;
   cudaFuncAttributes attributes{};
   int blocks = 0, device = 0, maximum_threads = 0;
-  auto error = cudaFuncGetAttributes(&attributes, kernel);
+  auto error = admit_shell_storage<A, B, C, Variant, Rys>(kernel);
   if (error != cudaSuccess) return error;
-  error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel,
-                                                        Schedule::lanes * Schedule::groups, 0);
+  error = cudaFuncGetAttributes(&attributes, kernel);
+  if (error != cudaSuccess) return error;
+  error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      &blocks, kernel, Schedule::lanes * Schedule::groups, dynamic_bytes);
   if (error != cudaSuccess) return error;
   error = cudaGetDevice(&device);
   if (error != cudaSuccess) return error;
@@ -85,7 +101,7 @@ cudaError_t profile_resources(Kernel kernel) {
   resource("rys_selected", Rys);
   resource("registers", attributes.numRegs);
   resource("static_shared_bytes", attributes.sharedSizeBytes);
-  resource("dynamic_shared_bytes", 0);
+  resource("dynamic_shared_bytes", dynamic_bytes);
   resource("resident_block_limit", blocks);
   resource("resident_thread_limit", blocks * Schedule::lanes * Schedule::groups);
   resource("sm_thread_limit", maximum_threads);
@@ -131,10 +147,14 @@ cudaError_t launch_packets(std::span<const DfShellBasisView> orbital,
     if (profiling) std::snprintf(name, sizeof(name), "shell_%u%u%u_packet", A, B, C);
     auto error = clear_work(diagnostics, packet.count, stream);
     if (error != cudaSuccess) return error;
+    error = admit_shell_storage<A, B, C, Variant, Rys>(
+        shell_packet<A, B, C, Variant, Rys, Screening, Mixed>);
+    if (error != cudaSuccess) return error;
     {
       runtime::cuda_trace::TraceRegion region(name, stream);
       shell_packet<A, B, C, Variant, Rys, Screening, Mixed>
-          <<<packet.blocks, Schedule::lanes * Schedule::groups, 0, stream>>>(
+          <<<packet.blocks, Schedule::lanes * Schedule::groups,
+             ShellStorage<A, B, C, Variant, Rys>::dynamic_bytes, stream>>>(
               orbital.front(), auxiliary.front(), positions, begin, count, weights, gradient,
               counters, pairs, packet, diagnostics ? diagnostics->device : nullptr, precision_work);
     }
@@ -232,13 +252,18 @@ cudaError_t launch_group(DfShellBasisView first, DfShellBasisView second, DfShel
   }
   auto error = clear_work(diagnostics, 1, stream);
   if (error != cudaSuccess) return error;
+  if (tasks) {
+    error = admit_shell_storage<A, B, C, Variant, Rys>(
+        shell_panel<A, B, C, Variant, Rys, Screening, Mixed>);
+    if (error != cudaSuccess) return error;
+  }
   runtime::cuda_trace::TraceRegion profile(profile_name, stream);
   if (tasks)
     shell_panel<A, B, C, Variant, Rys, Screening, Mixed>
         <<<static_cast<unsigned>((tasks + Schedule::groups - 1) / Schedule::groups),
-           Schedule::lanes * Schedule::groups, 0, stream>>>(
-            first, second, x, positions, begin, count, weights, gradient, counters, pairs, triangle,
-            tasks, diagnostics ? diagnostics->device : nullptr, precision_work);
+           Schedule::lanes * Schedule::groups, ShellStorage<A, B, C, Variant, Rys>::dynamic_bytes,
+           stream>>>(first, second, x, positions, begin, count, weights, gradient, counters, pairs,
+                     triangle, tasks, diagnostics ? diagnostics->device : nullptr, precision_work);
   error = cudaPeekAtLastError();
   profile.finish();
   if (error == cudaSuccess) error = read_work(diagnostics, 1, stream);
@@ -289,7 +314,8 @@ cudaError_t dispatch_class(const DfShellLaunch& context, double budget, Launch&&
     // Preserve those optimized strict kernels rather than changing schedules
     // or calling a losing dtype path Fast. Independent kernel probes still
     // qualify every float class; this is an endpoint cost policy, not availability.
-    constexpr bool mixed_contraction_preferred = A >= 2 || B >= 2;
+    constexpr bool mixed_contraction_preferred =
+        generated::narrow_contraction_available && (A >= 2 || B >= 2);
     // Discard the ineligible launch at template instantiation time. A normal
     // conditional still instantiates its CUDA kernel, even when host dead-code
     // elimination later removes the call. Keep private mixed-arithmetic probes
@@ -322,6 +348,14 @@ cudaError_t launch_group_class(DfShellBasisView first, DfShellBasisView second, 
             first, second, x, c.positions, c.begin, c.count, c.weights, c.gradient, c.counters,
             c.stream, c.pairs, triangle, c.diagnostics, c.precision_work);
       });
+}
+
+/** Largest opt-in request over the class's selectors; polynomial lowering owns
+ * every dynamic-storage class. */
+template <unsigned A, unsigned B, unsigned C>
+constexpr std::size_t shell_class_dynamic_bytes() {
+  return std::max({ShellStorage<A, B, C, 0>::dynamic_bytes, ShellStorage<A, B, C, 1>::dynamic_bytes,
+                   ShellStorage<A, B, C, 2>::dynamic_bytes});
 }
 
 template <unsigned A, unsigned B, unsigned C>

@@ -15,7 +15,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from generativeqc_compiler.integral.df_shell_derivatives import SUPPORTED_SHELL_CLASSES
+from generativeqc_compiler.integral.df_shell_derivatives import (
+    SUPPORTED_SHELL_CLASSES,
+    shell_schedule,
+)
 from generativeqc_compiler.integral.df_shell_units import emit_df_shell_units
 from generativeqc_compiler.integral.df_tuning.manifest import emit_policy
 from generativeqc_compiler.integral.df_tuning.policy import SCHEDULES
@@ -24,6 +27,19 @@ if TYPE_CHECKING:
     from conftest import NativeCxx
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def class_code(a: int, b: int, c: int) -> int:
+    """Injective probe label over orbital s-g and auxiliary s-h classes."""
+    return 30 * a + 6 * b + c
+
+
+def dynamic_bytes(angular: tuple[int, int, int]) -> int:
+    """Distinct stub request for each generated dynamic-storage class."""
+    schedule = shell_schedule(angular, 0)
+    return (
+        schedule.shared_bytes + class_code(*angular) if schedule.dynamic_shared else 0
+    )
 
 
 @pytest.fixture(scope="module")
@@ -55,7 +71,7 @@ namespace generativeqc::scf {struct DfShellDiagnostics {};}
     declarations = []
     for a, b, c in SUPPORTED_SHELL_CLASSES:
         declarations.append(
-            f"extern const DfShellDispatch df_shell_{a}{b}{c}{{panel<{a},{b},{c}>,group<{a},{b},{c}>,packets<{a},{b},{c}>}};"
+            f"extern const DfShellDispatch df_shell_{a}{b}{c}{{panel<{a},{b},{c}>,group<{a},{b},{c}>,packets<{a},{b},{c}>,{dynamic_bytes((a, b, c))}}};"
         )
     source = directory / "probe.cpp"
     source.write_text(
@@ -64,7 +80,7 @@ namespace generativeqc::scf {struct DfShellDiagnostics {};}
 #include <cstdlib>
 #include "scf/cuda/df_shell_dispatch.cuh"
 static int architecture=120, device_error=0, fail_class=-1, count=0;
-static int calls[80][3];
+static int calls[__CLASSES__][3];
 int cudaGetDevice(int* device) {*device=0;return device_error;}
 int cudaDeviceGetAttribute(int* value,cudaDeviceAttr kind,int) {
   *value=kind==cudaDevAttrComputeCapabilityMajor?architecture/10:architecture%10;
@@ -73,7 +89,7 @@ int cudaDeviceGetAttribute(int* value,cudaDeviceAttr kind,int) {
 namespace generativeqc::scf {
 template<unsigned A,unsigned B,unsigned C>
 int record(const DfShellLaunch& context) {
-  constexpr int code=20*A+5*B+C;
+  constexpr int code=30*A+6*B+C;
   calls[count][0]=code;calls[count][1]=context.variant;calls[count][2]=context.rys;++count;
   return code==fail_class?91:0;
 }
@@ -91,6 +107,14 @@ int main(int argc,char** argv) {
   int kind=std::atoi(argv[1]),full=std::atoi(argv[2]),variant=std::atoi(argv[3]);
   architecture=std::atoi(argv[4]);device_error=std::atoi(argv[5]);fail_class=std::atoi(argv[6]);
   bool empty=std::atoi(argv[7]);
+  if(kind==3) {
+    std::printf("{\"bytes\":[");
+    for(unsigned lo=0;lo<5;++lo)
+      for(unsigned lx=0;lx<6;++lx)
+        std::printf("%s%zu",lo+lx?",":"",df_shell_derivative_dynamic_shared_bytes(lo,lx));
+    std::printf("]}\n");
+    return 0;
+  }
   DfShellBasisView view{};int status;
   if(kind==0) status=launch_df_shell_derivative_panel(view,view,nullptr,0,0,nullptr,nullptr,nullptr,nullptr,full,variant,DfDerivativePairs::full);
   else if(kind==1) status=launch_df_shell_derivative_group(view,view,view,nullptr,0,0,nullptr,nullptr,nullptr,nullptr,full,variant,DfDerivativePairs::full,false);
@@ -99,7 +123,9 @@ int main(int argc,char** argv) {
   for(int i=0;i<count;++i) std::printf("%s[%d,%d,%d]",i?",":"",calls[i][0],calls[i][1],calls[i][2]);
   std::printf("]}\n");
 }
-""".replace("__DECLARATIONS__", "\n".join(declarations))
+""".replace("__DECLARATIONS__", "\n".join(declarations)).replace(
+            "__CLASSES__", str(len(SUPPORTED_SHELL_CLASSES))
+        )
     )
     executable = directory / "probe"
     native_cxx.build_executable(
@@ -160,7 +186,7 @@ def test_dispatch_preserves_domains_order_and_explicit_schedules(
 ) -> None:
     result = dispatcher(kind, full, variant, policy="legacy")
     domain = [
-        20 * a + 5 * b + c
+        class_code(a, b, c)
         for a, b, c in SUPPORTED_SHELL_CLASSES
         if full or (max(a, b, c) <= 1 and a + b + c > 0)
     ]
@@ -178,10 +204,10 @@ def test_qualified_policy_and_portable_target_selection(
         ).read_text()
     )
     choices = {
-        20 * int(row["class"][0]) + 5 * int(row["class"][1]) + int(row["class"][2]): row
+        class_code(*map(int, row["class"])): row
         for row in manifest["architectures"]["sm_120"]["kernels"]
     }
-    codes = [20 * a + 5 * b + c for a, b, c in SUPPORTED_SHELL_CLASSES]
+    codes = [class_code(*angular) for angular in SUPPORTED_SHELL_CLASSES]
     expected = [
         [
             code,
@@ -194,8 +220,7 @@ def test_qualified_policy_and_portable_target_selection(
     assert dispatcher(kind, policy="candidate")["calls"] == expected
     portable = manifest["portable"]
     portable_choices = {
-        20 * int(row["class"][0]) + 5 * int(row["class"][1]) + int(row["class"][2]): row
-        for row in portable["kernels"]
+        class_code(*map(int, row["class"])): row for row in portable["kernels"]
     }
     portable_expected = [
         [
@@ -226,7 +251,8 @@ def test_qualified_policy_and_portable_target_selection(
     assert dispatcher(kind, variant=1, schedule="packed")["calls"] == [
         [row[0], 1, row[2]] for row in expected
     ]
-    # Auxiliary g has generated strict lowering, but no qualified Rys policy.
+    # Auxiliary g, orbital g and auxiliary h have generated strict lowering,
+    # but no Rys policy.
     assert all(row[2] == 0 for row in expected[64:])
 
 
@@ -237,14 +263,37 @@ def test_errors_stop_dispatch_and_invalid_variant_is_rejected(
     assert dispatcher(kind, policy="invalid") == {"status": 1, "calls": []}
     assert dispatcher(kind, variant=3) == {"status": 1, "calls": []}
     assert dispatcher(kind, error=7) == {"status": 7, "calls": []}
-    failed = dispatcher(kind, fail=21)
-    assert failed["status"] == 91
-    codes = [20 * a + 5 * b + c for a, b, c in SUPPORTED_SHELL_CLASSES]
-    assert [row[0] for row in failed["calls"]] == codes[: codes.index(21) + 1]
-    # Auxiliary-g failures stop at the same exact class, without aliasing through-f.
-    failed_g = dispatcher(kind, fail=24)
-    assert failed_g["status"] == 91
-    assert [row[0] for row in failed_g["calls"]] == codes[: codes.index(24) + 1]
+    codes = [class_code(*angular) for angular in SUPPORTED_SHELL_CLASSES]
+    # Through-f, auxiliary-g and orbital-g/auxiliary-h failures stop at the
+    # same exact class, without aliasing another domain.
+    for angular in ((1, 0, 1), (1, 0, 4), (4, 0, 0), (0, 0, 5), (4, 4, 5)):
+        failed = dispatcher(kind, fail=class_code(*angular))
+        assert failed["status"] == 91
+        index = codes.index(class_code(*angular))
+        assert [row[0] for row in failed["calls"]] == codes[: index + 1]
+
+
+def test_dynamic_storage_request_covers_exact_angular_domain(
+    dispatcher: typing.Any,
+) -> None:
+    """The capacity query maximizes only classes the selected bases can launch."""
+    observed = dispatcher(3)["bytes"]
+    expected = [
+        max(
+            [
+                dynamic_bytes(angular)
+                for angular in SUPPORTED_SHELL_CLASSES
+                if max(angular[:2]) <= orbital and angular[2] <= auxiliary
+            ],
+            default=0,
+        )
+        for orbital in range(5)
+        for auxiliary in range(6)
+    ]
+    assert observed == expected
+    # Through-g bases never need opt-in storage; orbital g with auxiliary g/h does.
+    assert observed[3 * 6 + 4] == 0
+    assert observed[4 * 6 + 5] == dynamic_bytes((4, 4, 5)) > 48 * 1024
 
 
 def test_empty_packet_keeps_early_return_contract(dispatcher: typing.Any) -> None:

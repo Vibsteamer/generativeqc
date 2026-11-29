@@ -24,7 +24,8 @@ struct RysShell;
 namespace {
 namespace generated = generated_df_shell;
 // Each generated unit selects the scalar geometry/Boys capacity it needs.
-// Auxiliary g requires F_11; through-f units keep their original domain.
+// Auxiliary g requires F_11 and orbital g/auxiliary h F_14; through-f units
+// keep their original domain.
 namespace scalar = generated_df_shell::scalar;
 
 /** Publish one aggregated owner count; normal kernels receive a null sink. */
@@ -39,6 +40,27 @@ __device__ __forceinline__ bool df_shell_float_input(double value) {
   const float narrowed = static_cast<float>(value);
   return isfinite(narrowed) && (value == 0.0 || narrowed != 0.0f);
 }
+
+/** One group's folded weights, moment cache and primitive geometry. Static
+ * schedules declare separate arrays; a class above the static bound keeps the
+ * same layout in one opt-in dynamic group of exactly dynamic_bytes. */
+template <unsigned A, unsigned B, unsigned C, unsigned Variant, bool Rys = false>
+struct ShellStorage {
+  using Math = std::conditional_t<Rys, generated::RysShell<A, B, C>, generated::Shell<A, B, C>>;
+  using Schedule = generated::Schedule<A, B, C, Variant>;
+  union Cache {
+    double strict[3 * Math::axis_size];
+    float mixed[3 * Math::axis_size];
+  };
+  static constexpr std::size_t cache_offset = sizeof(double) * Math::components;
+  static constexpr std::size_t geometry_offset = cache_offset + sizeof(Cache);
+  static constexpr std::size_t dynamic_bytes =
+      Schedule::dynamic_shared ? geometry_offset + sizeof(scalar::Geometry) : 0;
+  static_assert(!Schedule::dynamic_shared || (Schedule::groups == 1 && !Rys));
+  static_assert(cache_offset % alignof(Cache) == 0 &&
+                geometry_offset % alignof(scalar::Geometry) == 0);
+  static_assert(dynamic_bytes <= Schedule::shared_bytes);
+};
 
 /** One generated subgroup owns a shell triple and contracts its public weights.
  * Sparse normalized AO expansions are applied to weights once, before any
@@ -56,22 +78,33 @@ __device__ __forceinline__ void contract_shell_task(
     const double* weights, double* gradient, unsigned long long* counters, DfDerivativePairs pairs,
     bool triangle, std::size_t task, std::size_t tasks, unsigned long long* work,
     unsigned long long* precision_work = nullptr) {
-  using Math = std::conditional_t<Rys, generated::RysShell<A, B, C>, generated::Shell<A, B, C>>;
-  using Schedule = generated::Schedule<A, B, C, Variant>;
+  using Storage = ShellStorage<A, B, C, Variant, Rys>;
+  using Math = typename Storage::Math;
+  using Schedule = typename Storage::Schedule;
   constexpr bool prepare_cache = !Rys || Math::shared_root_state;
   constexpr auto lanes = Schedule::lanes, groups = Schedule::groups;
-  union CacheStorage {
-    double strict[3 * Math::axis_size];
-    float mixed[3 * Math::axis_size];
-  };
-  __shared__ double all_weights[groups][Math::components];
-  __shared__ CacheStorage all_cache[groups];
-  __shared__ scalar::Geometry all_geometry[groups];
+  using CacheStorage = typename Storage::Cache;
   const unsigned lane = threadIdx.x % lanes, group = threadIdx.x / lanes;
   const unsigned mask = (0xffffffffU >> (32 - lanes)) << ((threadIdx.x % 32) / lanes * lanes);
   if (work) work += (blockIdx.x % DfShellDiagnostics::shards) * DfShellDiagnostics::metrics;
-  auto* cart_weights = all_weights[group];
-  auto& geometry = all_geometry[group];
+  double* cart_weights;
+  CacheStorage* group_cache;
+  scalar::Geometry* group_geometry;
+  if constexpr (Schedule::dynamic_shared) {
+    extern __shared__ double df_shell_dynamic_storage[];
+    auto* bytes = reinterpret_cast<unsigned char*>(df_shell_dynamic_storage);
+    cart_weights = df_shell_dynamic_storage;
+    group_cache = reinterpret_cast<CacheStorage*>(bytes + Storage::cache_offset);
+    group_geometry = reinterpret_cast<scalar::Geometry*>(bytes + Storage::geometry_offset);
+  } else {
+    __shared__ double all_weights[groups][Math::components];
+    __shared__ CacheStorage all_cache[groups];
+    __shared__ scalar::Geometry all_geometry[groups];
+    cart_weights = all_weights[group];
+    group_cache = all_cache + group;
+    group_geometry = all_geometry + group;
+  }
+  auto& geometry = *group_geometry;
   if (task >= tasks) return;
   const auto sc = auxiliary.shell_ids[auxiliary.begin[C] + task % auxiliary.count[C]];
   const auto pair = task / auxiliary.count[C];
@@ -235,9 +268,9 @@ __device__ __forceinline__ void contract_shell_task(
     using Arithmetic = std::conditional_t<Narrow, Candidate, Math>;
     auto* cache = [&] {
       if constexpr (Narrow)
-        return all_cache[group].mixed;
+        return group_cache->mixed;
       else
-        return all_cache[group].strict;
+        return group_cache->strict;
     }();
     Value independent[6]{};
     Value compensation[6]{};
@@ -247,9 +280,9 @@ __device__ __forceinline__ void contract_shell_task(
     if constexpr (prepare_cache) {
       if (lane == 0) {
         if constexpr (Narrow)
-          all_cache[group].mixed[0] = 0.0f;
+          group_cache->mixed[0] = 0.0f;
         else
-          all_cache[group].strict[0] = 0.0;
+          group_cache->strict[0] = 0.0;
       }
     }
     primitive_work = skipped_work = 0;
