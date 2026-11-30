@@ -2048,12 +2048,13 @@ class Calculator:
                 or g_shell_halogen_water(self._basis, atoms)
                 or g_shell_small_core_halide(self._basis, atoms)
             )
-            multiplicity = 2 if self._method == _native.METHOD_UHF else 1
+            multiplicities = (1, 2) if self._method == _native.METHOD_UHF else (1,)
             if (
                 molecular_halide or g_shell_halogen_hydride(self._basis, atoms)
             ) and any(
                 self._fitted_ecp_hf(self._basis, atoms, charge, multiplicity)
-                for charge in ((0, 1) if molecular_halide else (0,))
+                for charge in (-1, 0, 1)
+                for multiplicity in multiplicities
             ):
                 return "full_df"
         if (
