@@ -16,7 +16,7 @@ from generativeqc import (
     ElementBasis,
     _native,
 )
-from generativeqc.ecp import _fitted_ecp_orbital_angular_limit
+from generativeqc.ecp import _fitted_ecp_orbital_angular_limit, fitted_hf_ecp_domain
 
 LOCAL_POTENTIAL = json.dumps(
     [
@@ -211,3 +211,52 @@ def test_native_orbital_g_admission_matches_python_fitted_domain(
         assert decisions[state] is admitted, state
     assert {label for label, _, _ in decisions} == set(TOPOLOGIES)
     assert 0 < sum(decisions.values()) < len(decisions)
+
+
+def test_fitted_hf_ecp_domain_admits_singlet_uhf_on_qualified_halide_states() -> None:
+    """Broken-symmetry singlet UHF shares the scalar-ECP fitted domain with RHF singlets."""
+    admitted = (
+        ("HBr", 0, 1),
+        ("Br", -1, 1),
+        ("CH3I", 0, 1),
+        ("C4H6Br2O", 0, 1),
+        ("Br2", 0, 1),
+        ("IBr", 0, 1),
+        ("NaI", 0, 1),
+        ("CH2BrCl", 0, 1),
+    )
+    rejected = (
+        ("HBr", 1, 1),
+        ("CH3I", 2, 1),
+        ("C4H6Br2O", -2, 1),
+        ("BrH3", 0, 1),
+        ("NaI", 0, 3),
+        ("NaI-Na-ECP", 0, 1),
+        ("KI", 0, 1),
+        ("large-core-I", 0, 1),
+    )
+    for label, charge, multiplicity in admitted:
+        atoms = TOPOLOGIES[label]
+        basis = python_basis(atoms, "spherical")
+        molecule = [Atom(z, (0.0, 0.0, 3.1 * a)) for a, (z, _) in enumerate(atoms)]
+        assert fitted_hf_ecp_domain("uhf", basis, molecule, charge, multiplicity) is True, (
+            label,
+            charge,
+            multiplicity,
+        )
+        assert fitted_hf_ecp_domain("rhf", basis, molecule, charge, multiplicity) is True
+        assert (
+            fitted_hf_ecp_domain(
+                "uhf", python_basis(atoms, "cartesian"), molecule, charge, multiplicity
+            )
+            is False
+        )
+    for label, charge, multiplicity in rejected:
+        atoms = TOPOLOGIES[label]
+        basis = python_basis(atoms, "spherical")
+        molecule = [Atom(z, (0.0, 0.0, 3.1 * a)) for a, (z, _) in enumerate(atoms)]
+        assert fitted_hf_ecp_domain("uhf", basis, molecule, charge, multiplicity) is False, (
+            label,
+            charge,
+            multiplicity,
+        )

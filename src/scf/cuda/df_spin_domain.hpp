@@ -45,9 +45,9 @@ inline bool all_electron_spherical_system(const core::System& orbital) {
   return true;
 }
 
-inline bool fitted_small_core_halide_doublet(const core::System& orbital) {
-  return orbital.multiplicity == 2 && orbital.basis_representation == core::kSphericalBasis &&
-         !orbital.ecp_terms.empty() &&
+inline bool fitted_small_core_halide_unrestricted(const core::System& orbital) {
+  return (orbital.multiplicity == 1 || orbital.multiplicity == 2) &&
+         orbital.basis_representation == core::kSphericalBasis && !orbital.ecp_terms.empty() &&
          halide_composition(orbital).fitted_orbital_angular_limit(
              orbital.charge, orbital.multiplicity, orbital.electron_count) >= 4U;
 }
@@ -57,7 +57,7 @@ inline void require_cuda_df_spin_domain(const core::System& orbital, FockSpin sp
   if (spin != FockSpin::Unrestricted) return;
   const bool supports_orbital_g = fitted_halogen_dihydride_doublet(orbital) ||
                                   fitted_molecular_halide_doublet(orbital) ||
-                                  fitted_small_core_halide_doublet(orbital) ||
+                                  fitted_small_core_halide_unrestricted(orbital) ||
                                   all_electron_triplet_hydrogen_dimer(orbital) ||
                                   (full_range_fully_fitted &&
                                    all_electron_spherical_system(orbital));

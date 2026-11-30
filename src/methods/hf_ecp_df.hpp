@@ -16,7 +16,8 @@ inline void prepare_ecp_df_hf(core::System& system, const scf::ScfOptions& optio
     return;
   const auto composition = scf::cuda_execution::halide_composition(system);
   const bool restricted = method == GENERATIVEQC_METHOD_RHF && system.multiplicity == 1;
-  const bool unrestricted = method == GENERATIVEQC_METHOD_UHF && system.multiplicity == 2;
+  const bool unrestricted =
+      method == GENERATIVEQC_METHOD_UHF && (system.multiplicity == 1 || system.multiplicity == 2);
   const auto limit = composition.fitted_orbital_angular_limit(
       system.charge, system.multiplicity, system.electron_count);
   if ((!restricted && !unrestricted) || !limit || !execution.cuda_requested() ||

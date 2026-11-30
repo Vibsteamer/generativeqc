@@ -53,7 +53,7 @@ multiplicity, not on geometry. The native rule is
 `SmallCoreHalideComposition::fitted_orbital_angular_limit` in
 `src/molecule/small_core_halide.hpp`. The Python preflight
 `generativeqc.ecp.fitted_hf_ecp_domain` mirrors it for the fitted CUDA HF path,
-which additionally requires RHF singlets or UHF doublets.
+which additionally requires RHF singlets or UHF singlets/doublets.
 
 ## Interfaces and derivatives
 

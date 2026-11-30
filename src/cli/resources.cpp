@@ -388,8 +388,10 @@ int resources_command(const RunOptions& options, std::span<const generativeqc_at
     for (std::size_t i = 0; i < atoms.size(); ++i)
       halide.add(atoms[i].atomic_number, basis.core_electrons[i]);
   }
-  const bool fitted_spin = (options.method == GENERATIVEQC_METHOD_RHF && options.multiplicity == 1) ||
-                           (options.method == GENERATIVEQC_METHOD_UHF && options.multiplicity == 2);
+  const bool fitted_spin =
+      (options.method == GENERATIVEQC_METHOD_RHF && options.multiplicity == 1) ||
+      (options.method == GENERATIVEQC_METHOD_UHF &&
+       (options.multiplicity == 1 || options.multiplicity == 2));
   const auto orbital_limit = halide.fitted_orbital_angular_limit(
       options.charge, options.multiplicity, electrons);
   const bool fitted_halide = fitted_spin && orbital_limit && !cpu && !basis.ecp_terms.empty() &&

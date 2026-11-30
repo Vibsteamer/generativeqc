@@ -228,7 +228,7 @@ def fitted_hf_ecp_domain(
     """Admit the supported small-core halide states and orbital angular momenta."""
     if not isinstance(basis, BasisSet) or basis.representation != "spherical":
         return False
-    if (method, multiplicity) not in (("rhf", 1), ("uhf", 2)):
+    if (method, multiplicity) not in (("rhf", 1), ("uhf", 1), ("uhf", 2)):
         return False
     shell_limit = _fitted_ecp_orbital_angular_limit(basis, atoms, charge, multiplicity)
     if shell_limit <= 0:
