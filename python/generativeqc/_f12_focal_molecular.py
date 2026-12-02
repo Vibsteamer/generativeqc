@@ -2057,10 +2057,17 @@ class MolecularFocalProvider:
             except RuntimeError:
                 if not ordinary:
                     raise
-                # Diffuse core-valence RI bases (e.g. aug-cc-pwCVTZ-RIFIT on ionic pairs)
-                # can remain strictly SPD at min/max ~ 5e-11..9.9e-11; verify full-rank whitener accuracy.
+                # Diffuse core-valence RI bases (e.g. aug-cc-pwCVTZ-RIFIT on Al, P, S, or
+                # ionic pairs) can remain strictly SPD at min/max ~ 1e-11..9.9e-11 where
+                # symmetric eigendecomposition loses FP64 accuracy (~1e-6). Inverse Cholesky
+                # (L^{-1}) preserves W M W^T = I to ~1e-9 while keeping every downstream
+                # DF-MP2 energy, CPHF, and nuclear gradient contraction gauge-invariant.
                 whitener, metric_diagnostics = metric_whitener(
-                    m, self.metric_library, budget_bytes=self.budget_mib << 20, cutoff=1e-12
+                    m,
+                    self.metric_library,
+                    budget_bytes=self.budget_mib << 20,
+                    cutoff=1e-12,
+                    factorization="inverse_cholesky",
                 )
                 if not np.allclose(whitener @ m @ whitener.T, np.eye(len(m)), atol=2e-7, rtol=0):
                     raise

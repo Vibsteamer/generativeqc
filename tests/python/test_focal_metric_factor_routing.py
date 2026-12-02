@@ -133,3 +133,70 @@ def test_shared_raw_metric_direction_with_two_different_factors() -> None:
     for step in (2e-4, 1e-4):
         finite_difference = (evaluate(step)[0] - evaluate(-step)[0]) / (2 * step)
         np.testing.assert_allclose(np.vdot(bar, direction), finite_difference, atol=1e-8, rtol=0)
+
+
+def test_ordinary_panel_ill_conditioned_retry_uses_inverse_cholesky(
+    panel_shell: list[dict], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ill-conditioned ordinary RI metrics (e.g. Al aug-cc-pwCVTZ-RIFIT, cond ~ 3e10)
+    retry at cutoff=1e-12 with inverse_cholesky and still fail closed if accuracy fails."""
+    # Construct an SPD matrix with lambda_min / lambda_max = 3e-11 (fails 1e-10, passes 1e-12)
+    q_orth, _ = np.linalg.qr(np.array([[1.0, 2.0, -1.0], [0.5, -1.0, 3.0], [-2.0, 1.0, 0.5]]))
+    m_ill = q_orth @ np.diag([3.0e-11, 1.0e-4, 1.0]) @ q_orth.T
+    m_ill = 0.5 * (m_ill + m_ill.T)
+    monkeypatch.setattr(
+        molecular,
+        "focal_shell_layout",
+        lambda *a, **k: {"ao_sizes": (2, 3), "ao_offsets": (0, 12)},
+    )
+    monkeypatch.setattr(
+        molecular,
+        "forward_integrals",
+        lambda *a, **k: ({"metric": m_ill, "ao_coulomb": np.zeros((3, 2, 2))}, {}),
+    )
+    calls: list[dict[str, object]] = []
+
+    def factor(
+        m: np.ndarray,
+        library: Path,
+        *,
+        budget_bytes: int,
+        cutoff: float = 1e-10,
+        factorization: str = "symmetric",
+    ) -> tuple[np.ndarray, dict]:
+        calls.append({"cutoff": cutoff, "factorization": factorization})
+        if cutoff >= 1e-10:
+            raise RuntimeError("RI metric full-rank branch lost or unresolved near cutoff")
+        assert factorization == "inverse_cholesky"
+        w = np.linalg.solve(np.linalg.cholesky(m), np.eye(len(m)))
+        return w, {"factorization": factorization, "cutoff": cutoff}
+
+    monkeypatch.setattr(molecular, "metric_whitener", factor)
+    provider = molecular.MolecularFocalProvider(
+        shell_library=Path("shell.so"), metric_library=Path("response.so"), budget_mib=3
+    )
+    req = replace(request(XYZ, (0, 1, 2)), backend="cuda")
+    panel = provider._panel(req, "mp2_fit", orbital_only=True)
+    assert calls == [
+        {"cutoff": 1e-10, "factorization": "symmetric"},
+        {"cutoff": 1e-12, "factorization": "inverse_cholesky"},
+    ]
+    assert panel.metric_diagnostics["factorization"] == "inverse_cholesky"
+    np.testing.assert_allclose(panel.whitener @ m_ill @ panel.whitener.T, np.eye(3), atol=1e-7, rtol=0)
+
+    # Verify fail-closed rejection if the retry whitener violates the 2e-7 identity tolerance
+    def bad_retry(
+        m: np.ndarray,
+        library: Path,
+        *,
+        budget_bytes: int,
+        cutoff: float = 1e-10,
+        factorization: str = "symmetric",
+    ) -> tuple[np.ndarray, dict]:
+        if cutoff >= 1e-10:
+            raise RuntimeError("initial 1e-10 cutoff refusal")
+        return np.zeros_like(m), {"factorization": factorization, "cutoff": cutoff}
+
+    monkeypatch.setattr(molecular, "metric_whitener", bad_retry)
+    with pytest.raises(RuntimeError, match="initial 1e-10 cutoff refusal"):
+        provider._panel(req, "mp2_fit", orbital_only=True)
