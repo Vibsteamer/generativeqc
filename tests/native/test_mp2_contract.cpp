@@ -253,6 +253,52 @@ void provider_and_reference() {
     rejected = true;
   }
   require(rejected, "overflowing reference validation was accepted");
+  {
+    // High-condition-number AO basis (e.g. diffuse ha-Q on Al2F6 with cond(S) ~ 1e7)
+    // can produce ~1e-8 absolute AO drift in W = 0.5 D F D while MO Pulay residual
+    // remains < 1e-10. Construct an ill-conditioned 2x2 metric with cond(S) = 1e6
+    // and core energy -60 Eh, verify tiny AO drift along the soft eigenvector is
+    // accepted, and verify genuine MO or large AO corruption is still rejected.
+    generativeqc::hf::PhysicalReference ill{};
+    ill.nbf = 2;
+    ill.nocc = 1;
+    ill.energy = -60.0;
+    const double s_small = 1e-6;
+    // Orthonormal eigenvectors of S: u0 = (1,1)/sqrt(2) (ev 2.0), u1 = (1,-1)/sqrt(2) (ev s_small)
+    const double inv_s2 = 1.0 / std::sqrt(2.0);
+    const double a = 0.5 * (2.0 + s_small);
+    const double b = 0.5 * (2.0 - s_small);
+    ill.overlap = {a, b, b, a};
+    // C columns: c0 = u0 / sqrt(2.0) (occ, eps=-60), c1 = u1 / sqrt(s_small) (vir, eps=+1)
+    const double c0 = inv_s2 / std::sqrt(2.0);
+    const double c1 = inv_s2 / std::sqrt(s_small);
+    ill.coefficients = {c0, c1, c0, -c1};
+    ill.orbital_energies = {-60.0, 1.0};
+    // D = 2 c0 c0^T
+    ill.density = {2.0 * c0 * c0, 2.0 * c0 * c0, 2.0 * c0 * c0, 2.0 * c0 * c0};
+    // F = S C diag(eps) C^T S
+    const double f_a = -60.0 * 1.0 + 1.0 * 0.5 * s_small;
+    const double f_b = -60.0 * 1.0 - 1.0 * 0.5 * s_small;
+    ill.fock = {f_a, f_b, f_b, f_a};
+    const double w0 = 2.0 * (-60.0) * c0 * c0;  // -30.0
+    // Add 2e-8 AO perturbation along u1 u1^T (s_small^2 in MO space => ~2e-20 MO Pulay drift)
+    const double pert = 2.0e-8;
+    ill.weighted_density = {w0 + pert, w0 - pert, w0 - pert, w0 + pert};
+    generativeqc::scf::validate_physical_reference(ill);
+
+    // Genuine MO-space Pulay corruption along occupied u0 u0^T must still be rejected
+    auto bad_w = ill;
+    bad_w.weighted_density = {w0 + 1e-5, w0 + 1e-5, w0 + 1e-5, w0 + 1e-5};
+    std::string w_err;
+    try {
+      generativeqc::scf::validate_physical_reference(bad_w);
+    } catch (const std::exception& ex) {
+      w_err = ex.what();
+    }
+    require(w_err.find("invalid physical RHF reference weighted density") != std::string::npos &&
+                w_err.find("max_ao_diff=") != std::string::npos,
+            "corrupted weighted density must be rejected with diagnostic detail");
+  }
   const auto plan = provider.plan({2, 2, 2, 2});
   require(plan.allocation_bytes == 0 && plan.device_bytes == 0,
           "CPU provider must not claim GPU allocations");
