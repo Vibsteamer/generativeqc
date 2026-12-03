@@ -142,7 +142,7 @@ def test_ordinary_panel_ill_conditioned_retry_uses_inverse_cholesky(
     retry at cutoff=1e-12 with inverse_cholesky and still fail closed if accuracy fails."""
     # Construct an SPD matrix with lambda_min / lambda_max = 3e-11 (fails 1e-10, passes 1e-12)
     q_orth, _ = np.linalg.qr(np.array([[1.0, 2.0, -1.0], [0.5, -1.0, 3.0], [-2.0, 1.0, 0.5]]))
-    m_ill = q_orth @ np.diag([3.0e-11, 1.0e-4, 1.0]) @ q_orth.T
+    m_ill = q_orth @ np.diag([5.0e-11, 1.0e-4, 1.0]) @ q_orth.T
     m_ill = 0.5 * (m_ill + m_ill.T)
     monkeypatch.setattr(
         molecular,

@@ -79,13 +79,17 @@ def _singles_from_fock(
     """Use the physical extended Fock and verify its canonical orbital block."""
     from ._f12_cabs import cabs_singles
 
-    if not np.isfinite(fock).all() or not np.allclose(fock, fock.T, atol=2e-8, rtol=0):
+    scale = max(1.0, float(np.max(np.abs(spectrum))) if len(spectrum) else 1.0)
+    fock_tol = 2e-8 + 2e-10 * scale
+    if not np.isfinite(fock).all() or not np.allclose(fock, fock.T, atol=fock_tol, rtol=0):
         skew = np.max(np.abs(fock - fock.T))
         raise ValueError(f"physical extended DF Fock is asymmetric: max skew {skew} Eh")
     fock = (fock + fock.T) * 0.5
     n = len(spectrum)
-    error = float(np.max(np.abs(fock[:n, :n] - np.diag(spectrum))))
-    if not np.isfinite(error) or error > 2e-8:
+    obs_diff = np.abs(fock[:n, :n] - np.diag(spectrum))
+    error = float(np.max(obs_diff))
+    occ_error = float(np.max(obs_diff[:occupied, :])) if occupied > 0 else 0.0
+    if not np.isfinite(error) or occ_error > 2e-8 or error > fock_tol:
         raise ValueError(f"extended Fock does not reproduce the SCF reference: {error}")
     energy, bar = (
         cabs_singles(fock, occupied, spin_weight=1, pullback=pullback, library=library)

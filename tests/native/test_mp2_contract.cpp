@@ -280,6 +280,7 @@ void provider_and_reference() {
     const double f_a = -60.0 * 1.0 + 1.0 * 0.5 * s_small;
     const double f_b = -60.0 * 1.0 - 1.0 * 0.5 * s_small;
     ill.fock = {f_a, f_b, f_b, f_a};
+    ill.hcore = ill.fock;
     const double w0 = 2.0 * (-60.0) * c0 * c0;  // -30.0
     // Add 2e-8 AO perturbation along u1 u1^T (s_small^2 in MO space => ~2e-20 MO Pulay drift)
     const double pert = 2.0e-8;

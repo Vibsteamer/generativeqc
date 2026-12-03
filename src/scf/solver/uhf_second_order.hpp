@@ -780,7 +780,7 @@ inline std::optional<State> descend_along(const Problem& pb, const State& st, co
       512.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(st.energy));
   std::optional<State> best;
   double best_energy = st.energy - resolution;
-  for (const double angle : {0.1, 0.3, 0.6, -0.1, -0.3, -0.6}) {
+  for (const double angle : {0.05, 0.15, 0.35, 0.7, 1.1, -0.05, -0.15, -0.35, -0.7, -1.1}) {
     Vector x = mode;
     for (auto& v : x) v *= angle / length;
     auto [occupied, virtuals] = rotate(pb, st, x);
