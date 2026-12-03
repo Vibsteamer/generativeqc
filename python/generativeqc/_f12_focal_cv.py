@@ -1630,6 +1630,8 @@ def molecular_delta_cv_mp2_energy(
     provider: MolecularFocalProvider,
     request_cv: FocalRequest,
     request_fc: FocalRequest | None = None,
+    *,
+    initial_density: np.ndarray | None = None,
 ) -> FocalDeltaCVResult:
     """Evaluate pure conventional DF-MP2 Delta-CV = E_MP2(cv-active) - E_MP2(frozen-core).
 
@@ -1649,12 +1651,22 @@ def molecular_delta_cv_mp2_energy(
         provider.shell_library, host_reference=not cuda, budget_bytes=budget << 20
     )
 
-    seed_options = provider._seed_options(req_cv)
+    seed_options = dict(provider._seed_options(req_cv))
+    if initial_density is not None and "seed" not in seed_options:
+        seed_options["initial_density"] = initial_density
     ref_provenance = "native_df_reference"
     try:
-        ref = df_reference(
-            req_cv, forces=False, budget_mib=budget, **seed_options
-        )
+        try:
+            ref = df_reference(
+                req_cv, forces=False, budget_mib=budget, **seed_options
+            )
+        except RuntimeError:
+            if "initial_density" not in seed_options:
+                raise
+            fallback_options = {k: v for k, v in seed_options.items() if k != "initial_density"}
+            ref = df_reference(
+                req_cv, forces=False, budget_mib=budget, **fallback_options
+            )
     except NotImplementedError as exc:
         if not _is_eligible_for_focal_source_df_hf_fallback(req_cv, exc):
             raise
@@ -1755,6 +1767,8 @@ def molecular_delta_cv_mp2_energy_and_forces(
     provider: MolecularFocalProvider,
     request_cv: FocalRequest,
     request_fc: FocalRequest | None = None,
+    *,
+    initial_density: np.ndarray | None = None,
 ) -> FocalDeltaCVResult:
     """Evaluate pure conventional DF-MP2 Delta-CV energy and exact analytic 3N forces.
 
@@ -1777,12 +1791,22 @@ def molecular_delta_cv_mp2_energy_and_forces(
         provider.shell_library, host_reference=not cuda, budget_bytes=budget << 20
     )
 
-    seed_options = provider._seed_options(req_cv)
+    seed_options = dict(provider._seed_options(req_cv))
+    if initial_density is not None and "seed" not in seed_options:
+        seed_options["initial_density"] = initial_density
     ref_provenance = "native_df_reference"
     try:
-        ref = df_reference(
-            req_cv, forces=False, budget_mib=budget, **seed_options
-        )
+        try:
+            ref = df_reference(
+                req_cv, forces=False, budget_mib=budget, **seed_options
+            )
+        except RuntimeError:
+            if "initial_density" not in seed_options:
+                raise
+            fallback_options = {k: v for k, v in seed_options.items() if k != "initial_density"}
+            ref = df_reference(
+                req_cv, forces=False, budget_mib=budget, **fallback_options
+            )
     except NotImplementedError as exc:
         if not _is_eligible_for_focal_source_df_hf_fallback(req_cv, exc):
             raise

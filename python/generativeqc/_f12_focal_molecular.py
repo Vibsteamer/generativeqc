@@ -789,17 +789,25 @@ class MolecularFocalProvider:
         self,
         request_cv: FocalRequest,
         request_fc: FocalRequest | None = None,
+        *,
+        initial_density: np.ndarray | None = None,
     ) -> FocalDeltaCVResult:
         """Return pure conventional DF-MP2 additive core-valence energy (zero CABS, zero F12)."""
-        return molecular_delta_cv_mp2_energy(self, request_cv, request_fc)
+        return molecular_delta_cv_mp2_energy(
+            self, request_cv, request_fc, initial_density=initial_density
+        )
 
     def delta_cv_mp2_energy_and_forces(
         self,
         request_cv: FocalRequest,
         request_fc: FocalRequest | None = None,
+        *,
+        initial_density: np.ndarray | None = None,
     ) -> FocalDeltaCVResult:
         """Return pure conventional DF-MP2 additive core-valence energy and analytic 3N forces."""
-        return molecular_delta_cv_mp2_energy_and_forces(self, request_cv, request_fc)
+        return molecular_delta_cv_mp2_energy_and_forces(
+            self, request_cv, request_fc, initial_density=initial_density
+        )
 
     @staticmethod
     def validate_production_recipe(**kwargs) -> ProductionFocalRecipe:
@@ -1448,7 +1456,11 @@ class MolecularFocalProvider:
         )
 
     def low_order_energy_and_forces(
-        self, request: FocalRequest, *, include_hf_cabs: bool = True
+        self,
+        request: FocalRequest,
+        *,
+        include_hf_cabs: bool = True,
+        reference: FocalReference | None = None,
     ) -> FocalLowOrderForces:
         """Evaluate both low-order analytic forces and energies on one canonical root.
 
@@ -1461,12 +1473,17 @@ class MolecularFocalProvider:
         budget = _check_request(self, request)
         self._admit_host_budget(request, budget, None, singles=include_hf_cabs)
         try:
-            reference = resolve_df_reference(
-                request,
-                forces=include_hf_cabs,
-                budget_mib=budget,
-                **self._seed_options(request),
-            )
+            if reference is None:
+                reference = resolve_df_reference(
+                    request,
+                    forces=include_hf_cabs,
+                    budget_mib=budget,
+                    **self._seed_options(request),
+                )
+            elif include_hf_cabs and reference.forces is None:
+                raise ValueError(
+                    "low_order_energy_and_forces with include_hf_cabs=True requires reference forces"
+                )
             reference = partition_focal_reference(request, reference, budget)
             one, panels = self._cached_pair_sources(request, derivatives=True, budget=budget)
             self._admit_host_budget(request, budget, reference.occupied, singles=include_hf_cabs)
@@ -1719,6 +1736,7 @@ class MolecularFocalProvider:
                 forces=False,
                 preconvergence=self.preconvergence,
             )
+            self._pair_source_cache["last_ccsdf12b_telemetry"] = solved.telemetry
             return solved.ccsd_f12b_energy - low_order.mp2_f12_correlation_energy
 
         from ._f12_ucc_solver import SolverOptions, solve_focal_uccsd_f12b_energy
@@ -1794,6 +1812,7 @@ class MolecularFocalProvider:
                 forces=True,
                 preconvergence=self.preconvergence,
             )
+            self._pair_source_cache["last_ccsdf12b_telemetry"] = solved.telemetry
             assert solved.forces is not None
             return (
                 solved.ccsd_f12b_energy - low.mp2_f12_correlation_energy,

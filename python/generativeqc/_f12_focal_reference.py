@@ -664,3 +664,292 @@ def df_reference(
         execution_mode="native",
         one_electron_operator_identity=None if op is None else op.identity,
     )
+
+
+def reference_diagnostics(reference: FocalReference) -> dict[str, float | None]:
+    """Compute zero-iteration SCF diagnostics (HOMO/LUMO, <S^2>, spin contamination)."""
+    n_channels = len(reference.occupied)
+    if n_channels == 1:
+        nocc = int(reference.occupied[0])
+        eps = np.asarray(reference.orbital_energies[0], dtype=np.float64)
+        homo = float(np.max(eps[:nocc])) if nocc > 0 else None
+        lumo = float(np.min(eps[nocc:])) if nocc < eps.size else None
+        return {
+            "homo_energy_hartree": homo,
+            "homo_alpha_hartree": homo,
+            "homo_beta_hartree": homo,
+            "lumo_energy_hartree": lumo,
+            "s_squared": 0.0,
+            "s_squared_exact": 0.0,
+            "spin_contamination": 0.0,
+        }
+    na, nb = int(reference.occupied[0]), int(reference.occupied[1])
+    eps_a = np.asarray(reference.orbital_energies[0], dtype=np.float64)
+    eps_b = np.asarray(reference.orbital_energies[1], dtype=np.float64)
+    homo_a = float(np.max(eps_a[:na])) if na > 0 else None
+    homo_b = float(np.max(eps_b[:nb])) if nb > 0 else None
+    homos = [v for v in (homo_a, homo_b) if v is not None]
+    homo = max(homos) if homos else None
+    lumos = []
+    if na < eps_a.size:
+        lumos.append(float(np.min(eps_a[na:])))
+    if nb < eps_b.size:
+        lumos.append(float(np.min(eps_b[nb:])))
+    lumo = min(lumos) if lumos else None
+    sz = 0.5 * (na - nb)
+    s2_exact = sz * (sz + 1.0)
+    if na > 0 and nb > 0:
+        ca = np.asarray(reference.coefficients[0, :, :na], dtype=np.float64)
+        cb = np.asarray(reference.coefficients[1, :, :nb], dtype=np.float64)
+        ov = np.asarray(reference.overlap, dtype=np.float64)
+        sab = ca.T @ ov @ cb
+        contam = max(0.0, float(min(na, nb) - float(np.sum(sab * sab))))
+    else:
+        contam = 0.0
+    return {
+        "homo_energy_hartree": homo,
+        "homo_alpha_hartree": homo_a,
+        "homo_beta_hartree": homo_b,
+        "lumo_energy_hartree": lumo,
+        "s_squared": float(s2_exact + contam),
+        "s_squared_exact": float(s2_exact),
+        "spin_contamination": float(contam),
+    }
+
+
+def project_reference_density_across_bases(
+    source_request: FocalRequest,
+    source_reference: FocalReference,
+    target_request: FocalRequest,
+    *,
+    budget_mib: int = 512,
+) -> tuple[np.ndarray, float]:
+    """Project a converged occupied subspace onto a different OBS/JKFit at the same geometry.
+
+    Returns ``(initial_density, max_projection_residual)`` suitable for passing as
+    ``initial_density`` to ``df_reference(target_request, ...)``. Unlike
+    ``FocalReferenceSeed``, this helper explicitly supports cross-basis warm-start
+    transport (e.g. ha-D-F12 -> ha-T-F12 / ha-Q-F12 / ord-ha-D,T / ha-pwCVTZ / x2c-TZVPall)
+    without modifying same-basis displacement continuation semantics.
+    """
+    from .calculator import Calculator
+    from .overlap import cross_overlap
+    from .projection import project_occupied
+
+    if (
+        source_request.root_id,
+        source_request.charge,
+        source_request.multiplicity,
+        tuple(a.atomic_number for a in source_request.atoms),
+    ) != (
+        target_request.root_id,
+        target_request.charge,
+        target_request.multiplicity,
+        tuple(a.atomic_number for a in target_request.atoms),
+    ):
+        raise ValueError(
+            "Cross-basis projection requires matching ordered nuclei, charge, multiplicity, and root_id"
+        )
+    src_orb = source_request.basis.orbital
+    tgt_orb = target_request.basis.orbital
+    if src_orb.representation != "spherical" or tgt_orb.representation != "spherical":
+        raise ValueError("Cross-basis projection requires real-spherical orbital bases")
+    budget = (
+        checked_integer(
+            budget_mib, "projection budget in MiB", low=1, high=(2**63 - 1) >> 20
+        )
+        << 20
+    )
+    src_calc = Calculator(
+        method=source_request.root_id,
+        basis=src_orb,
+        auxiliary_basis=source_request.basis.jk_fit,
+        density_fitting="cpu_reference",
+        device="cpu",
+        initial_guess=None,
+        precision="fp64",
+    )
+    tgt_calc = Calculator(
+        method=target_request.root_id,
+        basis=tgt_orb,
+        auxiliary_basis=target_request.basis.jk_fit,
+        density_fitting="cpu_reference",
+        device="cpu",
+        initial_guess=None,
+        precision="fp64",
+    )
+    try:
+        options = {
+            "charge": target_request.charge,
+            "multiplicity": target_request.multiplicity,
+            "maximum_bytes": budget,
+        }
+        cross = cross_overlap(
+            tgt_calc, src_calc, target_request.atoms, source_atoms=source_request.atoms, **options
+        )
+        target_ov = cross_overlap(tgt_calc, tgt_calc, target_request.atoms, **options)
+        occupancy = 2 if target_request.root_id == "rhf" else 1
+        spin_densities = []
+        max_residual = 0.0
+        for coeff, nocc in zip(
+            source_reference.coefficients, source_reference.occupied, strict=True
+        ):
+            if nocc:
+                projected = project_occupied(
+                    source_reference.overlap,
+                    target_ov,
+                    cross,
+                    coeff[:, :nocc],
+                    occupation=occupancy,
+                )
+                spin_densities.append(np.asarray(projected.density, dtype=np.float64))
+                max_residual = max(
+                    max_residual, float(projected.diagnostics.projection_residual)
+                )
+            else:
+                spin_densities.append(np.zeros_like(target_ov, dtype=np.float64))
+    finally:
+        src_calc.clear_cache()
+        tgt_calc.clear_cache()
+    if len(spin_densities) == 1:
+        return np.ascontiguousarray(spin_densities[0], dtype=np.float64), max_residual
+    return np.ascontiguousarray(np.stack(spin_densities, axis=0), dtype=np.float64), max_residual
+
+
+def diagnose_rhf_external_stability(
+    request: FocalRequest,
+    reference: FocalReference,
+    *,
+    budget_mib: int = 512,
+    perturbation: float = 0.05,
+    energy_tolerance: float = 1e-6,
+) -> dict[str, float | bool | str | None]:
+    """Read-only RHF->UHF external stability diagnostic; never switches the RHF reference.
+
+    Perturbs the converged closed-shell RHF HOMO/LUMO pair asymmetrically in alpha/beta
+    channels to probe for a lower-energy broken-symmetry UHF determinant, returning
+    diagnostic flags only.
+    """
+    if request.root_id != "rhf" or request.multiplicity != 1 or len(reference.occupied) != 1:
+        return {
+            "checked": False,
+            "external_stable": None,
+            "energy_lowering_hartree": 0.0,
+            "bs_uhf_spin_contamination": None,
+            "status": "not_closed_shell_rhf",
+        }
+    nocc = int(reference.occupied[0])
+    c = np.asarray(reference.coefficients[0], dtype=np.float64)
+    nbf = c.shape[0]
+    if nocc <= 0 or nocc >= nbf:
+        return {
+            "checked": True,
+            "external_stable": True,
+            "energy_lowering_hartree": 0.0,
+            "bs_uhf_spin_contamination": 0.0,
+            "status": "no_virtual_space",
+        }
+    eps = np.asarray(reference.orbital_energies[0], dtype=np.float64)
+    homo_idx = int(np.argmax(eps[:nocc]))
+    lumo_idx = int(nocc + np.argmin(eps[nocc:]))
+    theta = float(perturbation)
+    ct, st = float(np.cos(theta)), float(np.sin(theta))
+    ca = c[:, :nocc].copy()
+    cb = c[:, :nocc].copy()
+    h_vec = c[:, homo_idx]
+    l_vec = c[:, lumo_idx]
+    ca[:, homo_idx] = ct * h_vec + st * l_vec
+    cb[:, homo_idx] = ct * h_vec - st * l_vec
+    seed_density = np.stack([ca @ ca.T, cb @ cb.T], axis=0)
+    uhf_req = replace(request, root_id="uhf")
+    try:
+        uhf_ref = df_reference(
+            uhf_req,
+            forces=False,
+            budget_mib=budget_mib,
+            initial_density=seed_density,
+        )
+    except Exception as exc:
+        return {
+            "checked": False,
+            "external_stable": None,
+            "energy_lowering_hartree": None,
+            "bs_uhf_spin_contamination": None,
+            "status": f"probe_failed:{type(exc).__name__}",
+        }
+    lowering = float(reference.energy - uhf_ref.energy)
+    diag = reference_diagnostics(uhf_ref)
+    unstable = lowering > float(energy_tolerance)
+    return {
+        "checked": True,
+        "external_stable": not unstable,
+        "energy_lowering_hartree": max(0.0, lowering),
+        "bs_uhf_spin_contamination": diag["spin_contamination"],
+        "status": "external_rhf_to_uhf_unstable" if unstable else "stable",
+    }
+
+
+def df_reference_warm_started(
+    request: FocalRequest,
+    *,
+    forces: bool = True,
+    budget_mib: int = 512,
+    warm_source: tuple[FocalRequest, FocalReference] | None = None,
+    dual_guess: bool = False,
+) -> FocalReference:
+    """Solve canonical DF-HF with optional cross-basis projection warm-start and safe fallback.
+
+    If ``warm_source=(src_request, src_reference)`` is provided, projects the converged
+    occupied subspace onto ``request`` as ``initial_density``; if projection is ineligible
+    or the warm-started solve fails to converge, safely falls back to a fresh default solve
+    (which still runs native RHF/UHF internal stability verification and downhill restarts).
+    When ``warm_source is None`` and ``dual_guess=True``, also tries a core-Hamiltonian
+    diagonalization initial density and retains the lower-energy internally stable determinant.
+    """
+    if warm_source is not None:
+        src_req, src_ref = warm_source
+        try:
+            projected_density, _ = project_reference_density_across_bases(
+                src_req, src_ref, request, budget_mib=budget_mib
+            )
+            return df_reference(
+                request,
+                forces=forces,
+                budget_mib=budget_mib,
+                initial_density=projected_density,
+            )
+        except Exception:
+            pass
+    primary = df_reference(request, forces=forces, budget_mib=budget_mib)
+    if not dual_guess or warm_source is not None:
+        return primary
+    # Alternate core-Hamiltonian density guess to break SAD/Huckel basin traps on base cardinal.
+    try:
+        ov = np.asarray(primary.overlap, dtype=np.float64)
+        hc = np.asarray(primary.hcore, dtype=np.float64)
+        evals_s, evecs_s = np.linalg.eigh(0.5 * (ov + ov.T))
+        keep = evals_s > 1e-10 * max(1.0, float(evals_s[-1]))
+        x = evecs_s[:, keep] * (evals_s[keep] ** -0.5)
+        _, c_orth = np.linalg.eigh(x.T @ (0.5 * (hc + hc.T)) @ x)
+        c_core = x @ c_orth
+        if len(primary.occupied) == 1:
+            nocc = int(primary.occupied[0])
+            core_density = 2.0 * (c_core[:, :nocc] @ c_core[:, :nocc].T)
+        else:
+            na, nb = int(primary.occupied[0]), int(primary.occupied[1])
+            da = c_core[:, :na] @ c_core[:, :na].T if na > 0 else np.zeros_like(ov)
+            db = c_core[:, :nb] @ c_core[:, :nb].T if nb > 0 else np.zeros_like(ov)
+            core_density = np.stack([da, db], axis=0)
+        alt = df_reference(
+            request,
+            forces=forces,
+            budget_mib=budget_mib,
+            initial_density=np.ascontiguousarray(core_density, dtype=np.float64),
+        )
+        if alt.energy < primary.energy - 1e-7:
+            return alt
+    except Exception:
+        pass
+    return primary
+
+

@@ -1023,6 +1023,7 @@ def evaluate_delta_sr_device(
     forces: bool,
     include_hf_forces: bool,
     device: DeltaSrDevice,
+    initial_density: np.ndarray | None = None,
 ) -> DeltaSrResult:
     """Device route of evaluate_delta_sr; see the module docstring for the stages."""
     from ._f12_cv_dfmp2_native import bind_delta_cv_native
@@ -1139,9 +1140,17 @@ def evaluate_delta_sr_device(
 
         start = time.perf_counter()
         with _stage("NR DF-HF", scf=True):
-            ref_nr = df_reference(
-                request, forces=False, budget_mib=budget, initial_density=sad_seed
-            )
+            nr_init = initial_density if initial_density is not None else sad_seed
+            try:
+                ref_nr = df_reference(
+                    request, forces=False, budget_mib=budget, initial_density=nr_init
+                )
+            except RuntimeError:
+                if initial_density is None:
+                    raise
+                ref_nr = df_reference(
+                    request, forces=False, budget_mib=budget, initial_density=sad_seed
+                )
         counts["scf_solves"] += 1
         times["df_hf_nr_s"] = time.perf_counter() - start
         _check_reference(ref_nr, request, nocc, unrestricted)

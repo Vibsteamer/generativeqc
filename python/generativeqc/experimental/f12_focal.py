@@ -16,6 +16,7 @@ import numpy as np
 
 from .. import (
     _f12_focal_cv,
+    _f12_focal_diagnostics,
     _f12_focal_increment,
     _f12_focal_integral_kernel,
     _f12_focal_molecular,
@@ -102,6 +103,16 @@ one_electron_sources = _f12_focal_one_electron.one_electron_sources
 FocalReference = _f12_focal_reference.FocalReference
 FocalReferenceSeed = _f12_focal_reference.FocalReferenceSeed
 df_reference = _f12_focal_reference.df_reference
+df_reference_warm_started = _f12_focal_reference.df_reference_warm_started
+project_reference_density_across_bases = (
+    _f12_focal_reference.project_reference_density_across_bases
+)
+reference_diagnostics = _f12_focal_reference.reference_diagnostics
+diagnose_rhf_external_stability = (
+    _f12_focal_reference.diagnose_rhf_external_stability
+)
+FocalSelfCheckReport = _f12_focal_diagnostics.FocalSelfCheckReport
+evaluate_zero_reference_gates = _f12_focal_diagnostics.evaluate_zero_reference_gates
 FocalF12Increment = _f12_focal_increment.FocalF12Increment
 FocalF12Sources = _f12_focal_increment.FocalF12Sources
 reference_f12_increment = _f12_focal_increment.reference_f12_increment
@@ -844,6 +855,16 @@ def _correlation_telemetry(
         result["frozen_occupied_indices"] = tuple(
             channel.indices for channel in frame.channels(request.correlation_space_id)
         )
+    if reference is not None:
+        scf_diag = _f12_focal_reference.reference_diagnostics(reference)
+        for key in (
+            "homo_energy_hartree",
+            "homo_alpha_hartree",
+            "homo_beta_hartree",
+            "s_squared",
+            "spin_contamination",
+        ):
+            result.setdefault(key, scf_diag[key])
     return result
 
 
@@ -1040,6 +1061,8 @@ def _molecular_f12_plan(
     *,
     forces: bool,
     center: FocalMolecularResult | None = None,
+    cross_basis_warm_start: bool = True,
+    dual_guess_base: bool = False,
 ) -> (
     FocalMolecularResult
     | FocalEnergyResult
@@ -1064,7 +1087,14 @@ def _molecular_f12_plan(
     by_basis: dict[str, list[FocalRequest]] = {}
     for request, _ in plan.steps:
         by_basis.setdefault(request.basis.basis_id, []).append(request)
+    ordered_bases = sorted(
+        by_basis.items(),
+        key=lambda item: (item[1][0].basis.cardinal, item[0]),
+    )
     share_references = provider.reference_seed is None or center is not None
+    use_cross_basis = (
+        cross_basis_warm_start and center is None and provider.reference_seed is None
+    )
     if center is not None:
         provider = replace(
             provider, reference_seed=lambda r: center.references[r.basis.basis_id]
@@ -1084,7 +1114,9 @@ def _molecular_f12_plan(
     energies = {}
     gradients = {}
     triples_meta: dict[tuple[str, Role], FocalTriplesEvaluation] = {}
-    for identity, requests in by_basis.items():
+    doubles_telemetry: dict[tuple[str, Role], dict[str, object]] = {}
+    warm_source: tuple[FocalRequest, FocalReference] | None = None
+    for identity, requests in ordered_bases:
         roles = {r.role for r in requests}
         share_explicit_parent = builtin_models and not forces and "triples_f12" in roles
         pair = replace(requests[0], role="mp2_f12_correlation")
@@ -1115,9 +1147,18 @@ def _molecular_f12_plan(
         expected_rank = center.cabs_ranks.get(identity) if center is not None else None
         if roles & {"mp2_f12_correlation", "ccsd_f12b_minus_mp2_f12"}:
             include_hf_cabs = "hf_cabs" in roles
+            pre_ref = None
+            if use_cross_basis and (warm_source is not None or dual_guess_base):
+                pre_ref = df_reference_warm_started(
+                    pair,
+                    forces=bool(forces and include_hf_cabs),
+                    budget_mib=provider.budget_mib,
+                    warm_source=warm_source,
+                    dual_guess=bool(dual_guess_base and warm_source is None),
+                )
             if forces:
                 low_forces = provider.low_order_energy_and_forces(
-                    pair, include_hf_cabs=include_hf_cabs
+                    pair, include_hf_cabs=include_hf_cabs, reference=pre_ref
                 )
                 low = low_forces.energies
                 low_order = low_forces
@@ -1131,6 +1172,7 @@ def _molecular_f12_plan(
                     pair,
                     expected_cabs_rank=expected_rank,
                     include_hf_cabs=include_hf_cabs,
+                    reference=pre_ref,
                     **(
                         {"include_occupied_partitions": True}
                         if "triples_plus" in roles
@@ -1159,14 +1201,30 @@ def _molecular_f12_plan(
                     energies[key] = provider.f12_doubles_energy(
                         pair, low_order=low, expected_cabs_rank=expected_rank
                     )
+                cc_tel = provider._pair_source_cache.get("last_ccsdf12b_telemetry")
+                if isinstance(cc_tel, Mapping):
+                    doubles_telemetry[key] = {
+                        k: cc_tel[k]
+                        for k in ("t1_diagnostic", "d1_diagnostic", "max_abs_t1", "max_abs_t2")
+                        if k in cc_tel
+                    }
         elif "hf_cabs" in roles:
             hf = replace(pair, role="hf_cabs")
-            reference = df_reference(
-                hf,
-                forces=forces,
-                budget_mib=provider.budget_mib,
-                **provider._seed_options(hf),
-            )
+            if use_cross_basis and (warm_source is not None or dual_guess_base):
+                reference = df_reference_warm_started(
+                    hf,
+                    forces=forces,
+                    budget_mib=provider.budget_mib,
+                    warm_source=warm_source,
+                    dual_guess=bool(dual_guess_base and warm_source is None),
+                )
+            else:
+                reference = df_reference(
+                    hf,
+                    forces=forces,
+                    budget_mib=provider.budget_mib,
+                    **provider._seed_options(hf),
+                )
             one = one_electron_sources(
                 hf,
                 library=provider.one_electron_library or provider.shell_library,
@@ -1208,12 +1266,21 @@ def _molecular_f12_plan(
         if reference is None:
             shared = references_by_fit.get(fit_key) if fit_key is not None else None
             if shared is None:
-                reference = df_reference(
-                    pair,
-                    forces=False,
-                    budget_mib=provider.budget_mib,
-                    **provider._seed_options(pair),
-                )
+                if use_cross_basis and (warm_source is not None or dual_guess_base):
+                    reference = df_reference_warm_started(
+                        pair,
+                        forces=False,
+                        budget_mib=provider.budget_mib,
+                        warm_source=warm_source,
+                        dual_guess=bool(dual_guess_base and warm_source is None),
+                    )
+                else:
+                    reference = df_reference(
+                        pair,
+                        forces=False,
+                        budget_mib=provider.budget_mib,
+                        **provider._seed_options(pair),
+                    )
             else:
                 # The conventional triples role keeps its own correlation fit
                 # and basis provenance while using the original SCF determinant.
@@ -1224,6 +1291,8 @@ def _molecular_f12_plan(
             )
         if fit_key is not None:
             references_by_fit[fit_key] = reference
+        if warm_source is None:
+            warm_source = (pair, reference)
         roots[identity] = FocalReferenceSeed(pair, reference)
         if roles & model_roles:
             assert evaluate_models is not None
@@ -1316,13 +1385,18 @@ def _molecular_f12_plan(
         if not math.isfinite(value):
             raise RuntimeError(f"nonfinite {request.role} molecular energy")
         meta = triples_meta.get((request.basis.basis_id, request.role))
+        raw_tel = (
+            meta.telemetry
+            if meta is not None
+            else doubles_telemetry.get((request.basis.basis_id, request.role), {})
+        )
         parts.append(FocalEnergyComponent(
             request, value, weight, (meta.executed_backend if meta is not None else
                                      roots[request.basis.basis_id].reference.executed_backend),
             meta.converged if meta is not None else True,
             meta.triples_model_id if meta is not None else None,
             _correlation_telemetry(
-                request, meta.telemetry if meta is not None else {},
+                request, raw_tel,
                 roots[request.basis.basis_id].reference,
             ),
         ))
@@ -1598,3 +1672,303 @@ def singlepoint_energy(
     result = _molecular_f12_plan(plan, provider, forces=False, center=center)
     assert isinstance(result, (FocalEnergyResult, FocalTriplesAlternatives))
     return result
+
+
+@dataclass(frozen=True)
+class FocalPointEvaluation:
+    """Complete focal evaluation with optional Delta-CV/Delta-SR and zero-reference self-checks."""
+
+    valence: FocalMolecularResult | FocalEnergyResult
+    self_check: FocalSelfCheckReport
+    quarantined: bool
+    self_healed: bool = False
+    delta_cv: FocalDeltaCVResult | None = None
+    delta_sr: typing.Any | None = None
+    total_energy_Eh: float = 0.0
+    total_forces_Eh_per_bohr: np.ndarray | None = None
+
+
+def _self_check_from_valence(
+    valence: FocalMolecularResult | FocalEnergyResult,
+    *,
+    charge: int,
+    external_stability: dict[str, typing.Any] | None = None,
+) -> FocalSelfCheckReport:
+    """Extract per-cardinal energies & SCF/CC diagnostics and run zero-reference gates."""
+    refs = valence.references
+    hf_by_card: dict[int, float] = {}
+    hfc_by_card: dict[int, float] = {}
+    mp2_by_card: dict[int, float] = {}
+    cc_by_card: dict[int, float] = {}
+    ordt_by_card: dict[int, float] = {}
+    hfo_by_card: dict[int, float] = {}
+    best_scf_diag: dict[str, float | None] = {}
+    best_cc_diag: dict[str, float | None] = {}
+    n_ve = 0
+
+    for seed in refs.values():
+        req = seed.request
+        ref = seed.reference
+        card = req.basis.cardinal
+        is_f12 = req.basis.f12_fit is not None
+        if is_f12:
+            hf_by_card[card] = float(ref.energy)
+        else:
+            hfo_by_card[card] = float(ref.energy)
+        # Track active valence electron count from the lowest-cardinal reference
+        if n_ve == 0:
+            occ_pair = (ref.occupied[0], ref.occupied[-1])
+            frozen = _f12_frozen_core.resolve_frozen_occupied(req, occ_pair)
+            n_ve = max(0, (occ_pair[0] - frozen[0]) + (occ_pair[1] - frozen[1]))
+            best_scf_diag = reference_diagnostics(ref)
+
+    for comp in valence.components:
+        if isinstance(comp, FocalEvaluation):
+            role = comp.term.role
+            card = comp.term.cardinal
+            val = float(comp.term.energy)
+            tel = comp.telemetry
+            is_f12 = True
+        else:
+            role = comp.request.role
+            card = comp.request.basis.cardinal
+            val = float(comp.energy)
+            tel = comp.telemetry
+            is_f12 = comp.request.basis.f12_fit is not None
+        if role == "hf_cabs":
+            hfc_by_card[card] = val
+        elif role == "mp2_f12_correlation":
+            mp2_by_card[card] = val
+        elif role == "ccsd_f12b_minus_mp2_f12":
+            cc_by_card[card] = val
+        elif role == "triples" and not is_f12:
+            ordt_by_card[card] = val
+        for k in ("t1_diagnostic", "d1_diagnostic", "max_abs_t1", "max_abs_t2"):
+            v = tel.get(k) if isinstance(tel, Mapping) else None
+            if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                prev = best_cc_diag.get(k)
+                best_cc_diag[k] = float(v) if prev is None else max(prev, float(v))
+
+    return evaluate_zero_reference_gates(
+        n_valence_electrons=n_ve,
+        charge=charge,
+        hf_D=hf_by_card.get(2),
+        hf_T=hf_by_card.get(3),
+        hf_Q=hf_by_card.get(4),
+        hf_cabs_D=hfc_by_card.get(2),
+        hf_cabs_T=hfc_by_card.get(3),
+        hf_cabs_Q=hfc_by_card.get(4),
+        mp2_f12_D=mp2_by_card.get(2),
+        mp2_f12_T=mp2_by_card.get(3),
+        mp2_f12_Q=mp2_by_card.get(4),
+        cc_inc_D=cc_by_card.get(2),
+        cc_inc_T=cc_by_card.get(3),
+        ordT_D=ordt_by_card.get(2),
+        ordT_T=ordt_by_card.get(3),
+        hf_ord_D=hfo_by_card.get(2),
+        hf_ord_T=hfo_by_card.get(3),
+        homo_energy_hartree=best_scf_diag.get("homo_energy_hartree"),
+        homo_alpha_hartree=best_scf_diag.get("homo_alpha_hartree"),
+        homo_beta_hartree=best_scf_diag.get("homo_beta_hartree"),
+        s_squared=best_scf_diag.get("s_squared"),
+        spin_contamination=best_scf_diag.get("spin_contamination"),
+        t1_diagnostic=best_cc_diag.get("t1_diagnostic"),
+        d1_diagnostic=best_cc_diag.get("d1_diagnostic"),
+        max_abs_t1=best_cc_diag.get("max_abs_t1"),
+        max_abs_t2=best_cc_diag.get("max_abs_t2"),
+        external_stability=external_stability,
+    )
+
+
+def evaluate_f12_focal_point(
+    atoms: Iterable[Atom | tuple[str | int, Sequence[float]]],
+    hf_cabs: FocalSeries[FocalBasis],
+    correlation: FocalSeries[FocalBasis],
+    *,
+    provider: MolecularFocalProvider,
+    root_id: str,
+    correlation_space_id: str = DEFAULT_PRODUCTION_CORRELATION_SPACE,
+    charge: int = 0,
+    multiplicity: int = 1,
+    backend: Backend = "cuda",
+    triples: _TriplesInput[FocalBasis] | None = None,
+    f12_doubles: FocalBasis | FocalSeries[FocalBasis] | None = None,
+    forces: bool = False,
+    delta_cv_basis: FocalBasis | None = None,
+    delta_sr_bases: tuple[BasisSet, BasisSet] | None = None,
+    protocol_id: str | None = None,
+    slater_normalization: SlaterNormalization | None = None,
+    cross_basis_warm_start: bool = True,
+    dual_guess_base: bool = False,
+    check_external_stability: bool = False,
+    auto_self_heal: bool = True,
+) -> FocalPointEvaluation:
+    """Evaluate a complete F12 focal point with cross-basis warm-start and self-check gates.
+
+    Solves the lowest-cardinal reference first (with native internal RHF/UHF stability
+    verification and downhill restarts), cascades cross-basis occupied-orbital projection
+    across higher cardinals, ordinary triples bases, optional Delta-CV, and optional
+    Delta-SR, runs all size-intensive zero-reference gates (A/B/C/D), and retries once
+    with dual-guess base-cardinal selection when a hard gate triggers.
+    """
+    resolved_norm = (
+        provider.slater_normalization
+        if slater_normalization is None
+        else slater_normalization
+    )
+    geometry = tuple(Atom.from_value(a) for a in atoms)
+    plan = plan_singlepoint(
+        geometry,
+        hf_cabs,
+        correlation,
+        None,
+        root_id=root_id,
+        correlation_space_id=correlation_space_id,
+        charge=charge,
+        multiplicity=multiplicity,
+        backend=backend,
+        triples=triples,
+        f12_doubles=f12_doubles,
+        protocol_id=protocol_id,
+        slater_normalization=resolved_norm,
+    )
+    plan = _prefer_qualified_tplus(plan, provider, triples, protocol_id)
+
+    def _run_once(use_dual_guess: bool):
+        raw_val = _molecular_f12_plan(
+            plan,
+            provider,
+            forces=forces,
+            cross_basis_warm_start=cross_basis_warm_start,
+            dual_guess_base=use_dual_guess,
+        )
+        if isinstance(raw_val, FocalTriplesAlternatives):
+            val_obj = next(iter(raw_val.variants.values()))
+        else:
+            val_obj = raw_val
+        base_seed = min(
+            val_obj.references.values(), key=lambda s: s.request.basis.cardinal
+        )
+        ext_stab = None
+        if check_external_stability and root_id == "rhf" and multiplicity == 1:
+            ext_stab = diagnose_rhf_external_stability(
+                base_seed.request, base_seed.reference, budget_mib=provider.budget_mib
+            )
+        report = _self_check_from_valence(
+            val_obj, charge=charge, external_stability=ext_stab
+        )
+        return val_obj, base_seed, report
+
+    valence, base_seed, report = _run_once(dual_guess_base)
+    self_healed = False
+    if report.quarantined and auto_self_heal and not dual_guess_base:
+        retry_val, retry_seed, retry_report = _run_once(True)
+        if not retry_report.quarantined or len(retry_report.quarantine_reasons) < len(
+            report.quarantine_reasons
+        ):
+            valence, base_seed, report = retry_val, retry_seed, retry_report
+            self_healed = not report.quarantined
+
+    delta_cv_res: FocalDeltaCVResult | None = None
+    if delta_cv_basis is not None:
+        req_cv = conventional_mp2_request(
+            geometry,
+            delta_cv_basis,
+            root_id=root_id,
+            correlation_space_id="cv-active",
+            charge=charge,
+            multiplicity=multiplicity,
+            backend=backend,
+            protocol_id=protocol_id,
+        )
+        req_fc = replace(req_cv, correlation_space_id=correlation_space_id)
+        cv_init = None
+        if cross_basis_warm_start:
+            try:
+                cv_init, _ = project_reference_density_across_bases(
+                    base_seed.request,
+                    base_seed.reference,
+                    req_cv,
+                    budget_mib=provider.budget_mib,
+                )
+            except Exception:
+                cv_init = None
+        if forces:
+            delta_cv_res = provider.delta_cv_mp2_energy_and_forces(
+                req_cv, req_fc, initial_density=cv_init
+            )
+        else:
+            delta_cv_res = provider.delta_cv_mp2_energy(
+                req_cv, req_fc, initial_density=cv_init
+            )
+
+    delta_sr_res = None
+    if delta_sr_bases is not None:
+        from .._x2c1e import evaluate_delta_sr
+        from .._x2c1e_device import DeltaSrDevice
+
+        x2c_orb, x2c_jk = delta_sr_bases
+        sr_init = None
+        if cross_basis_warm_start:
+            try:
+                sr_basis = FocalBasis(3, "x2c-sr-warmstart", x2c_orb, jk_fit=x2c_jk)
+                sr_req = replace(base_seed.request, basis=sr_basis)
+                sr_init, _ = project_reference_density_across_bases(
+                    base_seed.request,
+                    base_seed.reference,
+                    sr_req,
+                    budget_mib=provider.budget_mib,
+                )
+            except Exception:
+                sr_init = None
+        delta_sr_res = evaluate_delta_sr(
+            geometry,
+            x2c_orb,
+            x2c_jk,
+            x2c_jk,
+            charge=charge,
+            multiplicity=multiplicity,
+            root_id=root_id,
+            mode="dlu1e",
+            correlation_space=correlation_space_id,
+            forces=forces,
+            include_hf_forces=forces,
+            backend="cuda" if backend == "cuda" else "cpu",
+            device=(
+                DeltaSrDevice(
+                    provider=provider,
+                    focal_backend="cuda",
+                    capacity_fallback="cpu",
+                    scf_failure="cpu",
+                )
+                if backend == "cuda"
+                else None
+            ),
+            initial_density=sr_init,
+        )
+
+    total_e = float(valence.energy)
+    if delta_cv_res is not None:
+        total_e += float(delta_cv_res.delta_ordinary_mp2_Eh)
+    if delta_sr_res is not None:
+        total_e += float(delta_sr_res.delta_sr_mp2)
+
+    total_f = None
+    if forces and isinstance(valence, FocalMolecularResult):
+        total_f = np.asarray(valence.forces, dtype=np.float64).copy()
+        if delta_cv_res is not None and delta_cv_res.delta_forces is not None:
+            total_f += np.asarray(delta_cv_res.delta_forces, dtype=np.float64)
+        if delta_sr_res is not None and delta_sr_res.delta_forces_mp2 is not None:
+            total_f += np.asarray(delta_sr_res.delta_forces_mp2, dtype=np.float64)
+
+    return FocalPointEvaluation(
+        valence=valence,
+        self_check=report,
+        quarantined=report.quarantined,
+        self_healed=self_healed,
+        delta_cv=delta_cv_res,
+        delta_sr=delta_sr_res,
+        total_energy_Eh=total_e,
+        total_forces_Eh_per_bohr=total_f,
+    )
+

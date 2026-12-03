@@ -1769,6 +1769,7 @@ def evaluate_delta_sr(
     backend: Literal["cpu", "cuda"] = "cpu",
     device: DeltaSrDevice | None = None,
     cpu_threads: int = 0,
+    initial_density: np.ndarray | None = None,
 ) -> DeltaSrResult:
     """Evaluate pure additive Delta-SR at both DF-HF and DF-MP2 levels sharing 2e DF integrals.
 
@@ -1832,7 +1833,7 @@ def evaluate_delta_sr(
     if return_component_forces:
         raise ValueError("component forces are a host-route diagnostic; use backend='cpu'")
     try:
-        return evaluate_delta_sr_device(**host, device=device)
+        return evaluate_delta_sr_device(**host, device=device, initial_density=initial_density)
     except DeltaSrDeviceRefusal as exc:
         if device.capacity_fallback != "cpu":
             raise
