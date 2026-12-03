@@ -41,6 +41,7 @@ struct FocalRccTriplesValues {
   std::size_t triples_fp32_forward_gemms{}, triples_fp32_reverse_gemms{}, triples_workspace_bytes{};
   std::size_t triples_fp32_gemms{}, triples_fp64_gemms{};
   double ccsd_seconds{}, triples_seconds{}, lambda_seconds{}, source_response_seconds{};
+  double t1_diagnostic{}, d1_diagnostic{}, max_abs_t1{}, max_abs_t2{};
 };
 
 FocalRccTriplesValues focal_rcc_triples_values(
@@ -70,6 +71,7 @@ struct FocalRccF12bValues {
   std::size_t ccsd_iterations{}, lambda_iterations{};
   std::size_t f12_cuda_preparations{}, f12_cuda_rhs_evaluations{};
   double ccsd_seconds{}, lambda_seconds{}, source_response_seconds{}, total_seconds{};
+  double t1_diagnostic{}, d1_diagnostic{}, max_abs_t1{}, max_abs_t2{};
 };
 
 FocalRccF12bValues focal_rcc_f12b_values(

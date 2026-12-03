@@ -843,7 +843,7 @@ def spatial_rhf_ccsdf12b_v1(
         grad_buf = np.empty(3 * len(request.atoms), dtype=np.float64) if forces else None
         bar_f_buf = np.empty(n * n, dtype=np.float64) if forces else None
         bar_c_buf = np.empty(n * n, dtype=np.float64) if forces else None
-        tel_buf = np.zeros(10, dtype=np.float64)
+        tel_buf = np.zeros(14, dtype=np.float64)
         tel_buf[8:] = np.nan
 
         def ptr(arr: np.ndarray | None):
@@ -1012,6 +1012,10 @@ def spatial_rhf_ccsdf12b_v1(
         "lambda_fp32_gemm_calls": _tel_int("lambda_fp32_gemm_calls"),
         "lambda_fp64_gemm_calls": _tel_int("lambda_fp64_gemm_calls"),
         "lambda_owned_device_bytes": _tel_int("lambda_owned_device_bytes"),
+        "t1_diagnostic": float(tel_buf[10]) if math.isfinite(float(tel_buf[10])) else None,
+        "d1_diagnostic": float(tel_buf[11]) if math.isfinite(float(tel_buf[11])) else None,
+        "max_abs_t1": float(tel_buf[12]) if math.isfinite(float(tel_buf[12])) else None,
+        "max_abs_t2": float(tel_buf[13]) if math.isfinite(float(tel_buf[13])) else None,
     }
     return SpatialCcsdF12bResult(
         corr_energy,

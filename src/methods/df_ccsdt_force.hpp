@@ -5,6 +5,7 @@
 #include <optional>
 #include <vector>
 
+#include "cc/cc_amplitude_diagnostics.hpp"
 #include "cc/df_source_response.hpp"
 #include "cc/df_triples.hpp"
 #include "cc/lambda_response.hpp"
@@ -52,6 +53,7 @@ struct DFCCSDTResult {
   double total_seconds{}, triples_seconds{}, lambda_seconds{}, source_response_seconds{},
       orbital_seconds{};
   CcPerformanceDiagnostic primal;
+  cc::AmplitudeDiagnostics amplitude_diagnostics;
   cc::SolverDiagnostic solver;
   cc::LambdaDiagnostic lambda;
   hf::RHFFrameResponseResult orbital;

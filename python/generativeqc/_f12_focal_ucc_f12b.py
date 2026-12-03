@@ -300,7 +300,8 @@ def spin_blocked_uhf_f12b_v1(
     bar_fb_buf = np.empty(n * n, dtype=np.float64) if forces else None
     bar_ca_buf = np.empty(n * n, dtype=np.float64) if forces else None
     bar_cb_buf = np.empty(n * n, dtype=np.float64) if forces else None
-    tel_buf = np.zeros(10, dtype=np.float64)
+    tel_buf = np.full(14, np.nan, dtype=np.float64)
+    tel_buf[:10] = 0.0
 
     cuda = request.backend == "cuda"
     budget_bytes = provider.budget_mib << 20
@@ -387,7 +388,7 @@ def spin_blocked_uhf_f12b_v1(
         )
         _native.check(lib, status, context=ctx)
 
-    telemetry: dict[str, float | bool | int | str] = {
+    telemetry: dict[str, float | bool | int | str | None] = {
         "ccsd_fp32_executed": bool(tel_buf[0] != 0.0),
         "lambda_fp32_executed": bool(tel_buf[1] != 0.0),
         "ccsd_seconds": float(tel_buf[4]),
@@ -398,6 +399,10 @@ def spin_blocked_uhf_f12b_v1(
         "frozen_alpha": frozen_a,
         "frozen_beta": frozen_b,
         "preconvergence": preconvergence,
+        "t1_diagnostic": float(tel_buf[10]) if np.isfinite(tel_buf[10]) else None,
+        "d1_diagnostic": float(tel_buf[11]) if np.isfinite(tel_buf[11]) else None,
+        "max_abs_t1": float(tel_buf[12]) if np.isfinite(tel_buf[12]) else None,
+        "max_abs_t2": float(tel_buf[13]) if np.isfinite(tel_buf[13]) else None,
     }
 
     raw_f12_cotangents: dict[str, np.ndarray] | None = None

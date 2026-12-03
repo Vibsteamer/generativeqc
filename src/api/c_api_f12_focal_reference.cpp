@@ -307,7 +307,7 @@ generativeqc_status focal_df_reference(
       // Closed-shell determinants stay in RHF, so stability is internal only.
       namespace so = scf::solver::uhf_second_order;
       constexpr double kStabilityTolerance = 1e-5;
-      constexpr unsigned kMaximumRestarts = 4;
+      constexpr unsigned kMaximumRestarts = 6;
       const bool restricted = spins == 1;
       const std::string kind = restricted ? "RHF" : "UHF";
       const auto& ints = plan.one_electron();
@@ -358,14 +358,15 @@ generativeqc_status focal_df_reference(
                     mode.complete_rotation_space ? "complete" : "davidson_subspace");
         return mode;
       };
-      const auto polish = [&](const so::State& state) {
+      const auto polish = [&](const so::State& state, double damping = 1.0,
+                              int max_iterations = 200) {
         auto polish_options = options;
         polish_options.strict_initial_density = false;
         polish_options.use_antisymmetric_rhf_commutator = restricted;
         polish_options.level_shift = 0.0;
-        polish_options.density_damping = 1.0;
+        polish_options.density_damping = damping;
         polish_options.enable_diis = true;
-        polish_options.max_iterations = 200;
+        polish_options.max_iterations = max_iterations;
         auto density = scf::reference::concatenate(state.density[0], state.density[1]);
         if (restricted) {
           for (std::size_t k = 0; k < nn; ++k) density[k] += density[nn + k];
@@ -397,7 +398,12 @@ generativeqc_status focal_df_reference(
           unsigned probes = 0;
           auto lower = so::descend_along(problem, state, mode.vector, probes);
           if (!lower) break;
-          auto next = polish(refine(std::move(*lower)).state);
+          auto refined = refine(std::move(*lower));
+          auto next = polish(refined.state);
+          if (!next.converged || !(next.energy < candidate.energy)) {
+            auto damped = polish(refined.state, 0.5, 240);
+            if (damped.converged && damped.energy < candidate.energy) next = std::move(damped);
+          }
           if (!next.converged || !(next.energy < candidate.energy)) break;
           candidate = std::move(next);
         }
@@ -468,9 +474,9 @@ generativeqc_status focal_df_reference(
     };
     auto run_ladder = [&](const scf::PreparedFockPlan& plan) {
       auto st = scf::run_prepared_fock_strategy(plan, options, start);
-      // Converged closed-shell primaries return directly. Failed closed-shell
-      // primaries and open-shell references go through the stability search.
-      if (spins == 1 && st.converged) return st;
+      // Both closed-shell (RHF->RHF internal only) and open-shell (UHF->UHF)
+      // focal references pass through internal stability verification and
+      // bounded downhill restarts so excited/saddle roots do not leak silently.
       return settle(plan, std::move(st));
     };
     const auto strategy = scf::fock_strategy_for_execution(options);
@@ -966,6 +972,10 @@ extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_rcc_triples_v
         telemetry_out[15] = static_cast<double>(result.triples_fp32_reverse_gemms);
       if (telemetry_count >= 17)
         telemetry_out[16] = static_cast<double>(result.triples_workspace_bytes);
+      if (telemetry_count >= 18) telemetry_out[17] = result.t1_diagnostic;
+      if (telemetry_count >= 19) telemetry_out[18] = result.d1_diagnostic;
+      if (telemetry_count >= 20) telemetry_out[19] = result.max_abs_t1;
+      if (telemetry_count >= 21) telemetry_out[20] = result.max_abs_t2;
     }
     if (forces) cc::detail::capture_last_lambda_telemetry(context->lambda_telemetry);
     trace.finish();
@@ -1109,6 +1119,10 @@ extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_rcc_f12b_v1(
       telemetry_out[7] = result.total_seconds;
       if (telemetry_count >= 9) telemetry_out[8] = static_cast<double>(result.f12_cuda_preparations);
       if (telemetry_count >= 10) telemetry_out[9] = static_cast<double>(result.f12_cuda_rhs_evaluations);
+      if (telemetry_count >= 11) telemetry_out[10] = result.t1_diagnostic;
+      if (telemetry_count >= 12) telemetry_out[11] = result.d1_diagnostic;
+      if (telemetry_count >= 13) telemetry_out[12] = result.max_abs_t1;
+      if (telemetry_count >= 14) telemetry_out[13] = result.max_abs_t2;
     }
     if (forces) cc::detail::capture_last_lambda_telemetry(context->lambda_telemetry);
     trace.finish();
@@ -1419,6 +1433,10 @@ extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_ucc_triples_v
         telemetry_out[10] = static_cast<double>(result.triples_fp32_reverse_gemms);
       if (telemetry_count >= 12)
         telemetry_out[11] = result.triples_compensated_w_executed ? 1.0 : 0.0;
+      if (telemetry_count >= 13) telemetry_out[12] = result.t1_diagnostic;
+      if (telemetry_count >= 14) telemetry_out[13] = result.d1_diagnostic;
+      if (telemetry_count >= 15) telemetry_out[14] = result.max_abs_t1;
+      if (telemetry_count >= 16) telemetry_out[15] = result.max_abs_t2;
     }
     trace.finish();
     return GENERATIVEQC_STATUS_SUCCESS;
@@ -1648,6 +1666,10 @@ extern "C" GENERATIVEQC_API generativeqc_status generativeqc_focal_ucc_f12b_v1(
       telemetry_out[7] = result.source_response_seconds;
       telemetry_out[8] = static_cast<double>(result.ccsd_iterations);
       telemetry_out[9] = static_cast<double>(result.lambda_iterations);
+      if (telemetry_count >= 11) telemetry_out[10] = result.t1_diagnostic;
+      if (telemetry_count >= 12) telemetry_out[11] = result.d1_diagnostic;
+      if (telemetry_count >= 13) telemetry_out[12] = result.max_abs_t1;
+      if (telemetry_count >= 14) telemetry_out[13] = result.max_abs_t2;
     }
     trace.finish();
     return GENERATIVEQC_STATUS_SUCCESS;

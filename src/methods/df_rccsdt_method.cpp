@@ -203,6 +203,10 @@ class DfRccsdtPrepared final : public PreparedCalculation {
     out.lambda_seconds = native.lambda_seconds;
     out.source_response_seconds = native.source_response_seconds;
     out.total_seconds = native.total_seconds;
+    out.t1_diagnostic = native.amplitude_diagnostics.t1_diagnostic;
+    out.d1_diagnostic = native.amplitude_diagnostics.d1_diagnostic;
+    out.max_abs_t1 = native.amplitude_diagnostics.max_abs_t1;
+    out.max_abs_t2 = native.amplitude_diagnostics.max_abs_t2;
     return out;
 #else
     (void)retained_bytes;
@@ -290,6 +294,10 @@ class DfRccsdtPrepared final : public PreparedCalculation {
       triples->triples_seconds = native.triples_seconds;
       triples->lambda_seconds = native.lambda_seconds;
       triples->source_response_seconds = native.source_response_seconds;
+      triples->t1_diagnostic = native.amplitude_diagnostics.t1_diagnostic;
+      triples->d1_diagnostic = native.amplitude_diagnostics.d1_diagnostic;
+      triples->max_abs_t1 = native.amplitude_diagnostics.max_abs_t1;
+      triples->max_abs_t2 = native.amplitude_diagnostics.max_abs_t2;
     }
     return std::move(native.method_result);
 #else

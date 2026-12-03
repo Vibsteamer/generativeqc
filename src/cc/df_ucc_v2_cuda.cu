@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "cc/cc_amplitude_diagnostics.hpp"
 #include "cc/df_ucc_v2_cuda_internal.cuh"
 
 namespace generativeqc::cc {
@@ -38,6 +39,49 @@ DFUccV2Result run_df_ucc_v2_cuda(const core::System& orbital, const core::System
   result.ccsd_seconds = std::chrono::duration<double>(t_ccsd_end - t_start).count();
   result.frozen_alpha = src.dims.fa;
   result.frozen_beta = src.dims.fb;
+  {
+    const auto& d = src.dims;
+    std::vector<double> h_t1a(d.oa * d.va, 0.0), h_t1b(d.ob * d.vb, 0.0);
+    double max_t2 = 0.0;
+    {
+      runtime::CudaDeviceScope dev_scope(src.device);
+      if (!h_t1a.empty() && ccsd.amplitudes.t1a()) {
+        v2_detail::cuda_detail::cuda_check(
+            cudaMemcpyAsync(h_t1a.data(), ccsd.amplitudes.t1a(),
+                            h_t1a.size() * sizeof(double), cudaMemcpyDeviceToHost, src.stream),
+            "download t1a diagnostics");
+      }
+      if (!h_t1b.empty() && ccsd.amplitudes.t1b()) {
+        v2_detail::cuda_detail::cuda_check(
+            cudaMemcpyAsync(h_t1b.data(), ccsd.amplitudes.t1b(),
+                            h_t1b.size() * sizeof(double), cudaMemcpyDeviceToHost, src.stream),
+            "download t1b diagnostics");
+      }
+      v2_detail::cuda_detail::cuda_check(cudaStreamSynchronize(src.stream),
+                                         "sync t1 diagnostics");
+      const std::size_t n2aa = d.oa * d.oa * d.va * d.va;
+      const std::size_t n2ab = d.oa * d.ob * d.va * d.vb;
+      const std::size_t n2bb = d.ob * d.ob * d.vb * d.vb;
+      if (n2aa && ccsd.amplitudes.t2aa()) {
+        max_t2 = std::max(max_t2, v2_detail::cuda_detail::device_max_abs(
+                                      ccsd.amplitudes.t2aa(), n2aa, src.device, src.stream));
+      }
+      if (n2ab && ccsd.amplitudes.t2ab()) {
+        max_t2 = std::max(max_t2, v2_detail::cuda_detail::device_max_abs(
+                                      ccsd.amplitudes.t2ab(), n2ab, src.device, src.stream));
+      }
+      if (n2bb && ccsd.amplitudes.t2bb()) {
+        max_t2 = std::max(max_t2, v2_detail::cuda_detail::device_max_abs(
+                                      ccsd.amplitudes.t2bb(), n2bb, src.device, src.stream));
+      }
+    }
+    const auto amp_diag =
+        compute_uhf_t1_diagnostics(d.oa, d.ob, d.va, d.vb, h_t1a, h_t1b, max_t2);
+    result.t1_diagnostic = amp_diag.t1_diagnostic;
+    result.d1_diagnostic = amp_diag.d1_diagnostic;
+    result.max_abs_t1 = amp_diag.max_abs_t1;
+    result.max_abs_t2 = amp_diag.max_abs_t2;
+  }
 
   v2_detail::cuda_detail::CudaTriplesResult triples;
   if (options.compute_triples) {

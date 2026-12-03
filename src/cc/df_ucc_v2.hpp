@@ -108,6 +108,10 @@ struct DFUccV2Result {
   std::size_t frozen_beta{};
   int ccsd_iterations{};
   int lambda_iterations{};
+  double t1_diagnostic{};
+  double d1_diagnostic{};
+  double max_abs_t1{};
+  double max_abs_t2{};
 };
 
 /** Host OpenBLAS-backed spin-blocked DF-UCCSD(T)/(T+) / UCCSD-F12b v2 engine.

@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "cc/cc_amplitude_diagnostics.hpp"
 #include "cc/df_ucc_v2_internal.hpp"
 
 namespace generativeqc::cc {
@@ -36,6 +37,14 @@ DFUccV2Result run_df_ucc_v2_cpu(const core::System& orbital, const core::System&
   result.ccsd_seconds = std::chrono::duration<double>(t_ccsd_end - t_start).count();
   result.frozen_alpha = src.dims.fa;
   result.frozen_beta = src.dims.fb;
+  const auto amp_diag = compute_uhf_amplitude_diagnostics(
+      src.dims.oa, src.dims.ob, src.dims.va, src.dims.vb,
+      ccsd.amplitudes.t1a, ccsd.amplitudes.t1b,
+      ccsd.amplitudes.t2aa, ccsd.amplitudes.t2ab, ccsd.amplitudes.t2bb);
+  result.t1_diagnostic = amp_diag.t1_diagnostic;
+  result.d1_diagnostic = amp_diag.d1_diagnostic;
+  result.max_abs_t1 = amp_diag.max_abs_t1;
+  result.max_abs_t2 = amp_diag.max_abs_t2;
 
   v2_detail::SpinBlockedTriplesResult triples;
   if (options.compute_triples) {

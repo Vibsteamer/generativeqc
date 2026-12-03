@@ -765,7 +765,7 @@ def spatial_rhf_triples_v2(
         bar_f_buf = np.empty(n * n, dtype=np.float64) if forces else None
         bar_c_buf = np.empty(n * n, dtype=np.float64) if forces else None
         # Unwritten fields from an earlier v2 implementation must remain distinguishable.
-        tel_buf = np.full(17, np.nan, dtype=np.float64)
+        tel_buf = np.full(21, np.nan, dtype=np.float64)
 
         def ptr(arr: np.ndarray | None):
             return arr.ctypes.data_as(ct.POINTER(ct.c_double)) if arr is not None else None
@@ -798,7 +798,14 @@ def spatial_rhf_triples_v2(
         tel_buf, forces=forces, fp32_requested=triples_fp32_w, spatial_cuda=True, cpu=False,
         schedule=triples_w_schedule,
     )
-    telemetry.update(frozen_occupied=frozen, preconvergence=preconvergence)
+    telemetry.update(
+        frozen_occupied=frozen,
+        preconvergence=preconvergence,
+        t1_diagnostic=float(tel_buf[17]) if np.isfinite(tel_buf[17]) else None,
+        d1_diagnostic=float(tel_buf[18]) if np.isfinite(tel_buf[18]) else None,
+        max_abs_t1=float(tel_buf[19]) if np.isfinite(tel_buf[19]) else None,
+        max_abs_t2=float(tel_buf[20]) if np.isfinite(tel_buf[20]) else None,
+    )
     forces_out = None
     if forces:
         assert provider is not None and grad_buf is not None and bar_f_buf is not None and bar_c_buf is not None
@@ -959,7 +966,7 @@ def spin_blocked_uhf_triples_v2(
         bar_fb_buf = np.empty(n * n, dtype=np.float64) if forces else None
         bar_ca_buf = np.empty(n * n, dtype=np.float64) if forces else None
         bar_cb_buf = np.empty(n * n, dtype=np.float64) if forces else None
-        tel_buf = np.full(12, np.nan, dtype=np.float64)
+        tel_buf = np.full(16, np.nan, dtype=np.float64)
 
         def ptr(arr: np.ndarray | None):
             return (
@@ -1015,6 +1022,10 @@ def spin_blocked_uhf_triples_v2(
         frozen_alpha=frozen_a,
         frozen_beta=frozen_b,
         preconvergence=preconvergence,
+        t1_diagnostic=float(tel_buf[12]) if np.isfinite(tel_buf[12]) else None,
+        d1_diagnostic=float(tel_buf[13]) if np.isfinite(tel_buf[13]) else None,
+        max_abs_t1=float(tel_buf[14]) if np.isfinite(tel_buf[14]) else None,
+        max_abs_t2=float(tel_buf[15]) if np.isfinite(tel_buf[15]) else None,
     )
     forces_out = None
     if forces:

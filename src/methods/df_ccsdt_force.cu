@@ -7,6 +7,7 @@
 #include <string_view>
 #include <utility>
 
+#include "cc/cc_amplitude_diagnostics.hpp"
 #include "cc/phase_observation.hpp"
 #include "integrals/electron_interaction_source.hpp"
 #include "methods/df_ccsdt_force.hpp"
@@ -251,6 +252,10 @@ static DFCCSDTResult run_df_ccsdt_native_attempt(
   }
   if (replay_state)
     result.numeric_capacity_bytes = std::max(base, state.df_mp2.numeric_capacity_bytes);
+  if (!demand.mp2) {
+    result.amplitude_diagnostics =
+        cc::compute_rhf_amplitude_diagnostics(o, v, state.solved.t1, state.solved.t2);
+  }
   const auto borrowed = bytes(p.df_bov.size() + p.df_bvv.size() + p.ovoo.size() + p.ovov.size() +
                               p.fov.size() + state.solved.t1.size() + state.solved.t2.size() +
                               state.eps_o.size() + state.eps_v.size());
