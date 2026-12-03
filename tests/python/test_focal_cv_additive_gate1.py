@@ -341,9 +341,11 @@ def test_cv_active_atom_table_and_resolution():
         assert cv_active_frozen_orbitals_for_atom(z) == 0
 
     # 11 <= Z <= 18 (Na..Ar): keep deep 1s frozen (1 orbital), correlate 2s2p + valence!
+    # Na, Mg, Al (11 <= Z <= 13) also correlate 2s2p in main valence FC/FC9 (Delta-CV == 0).
     for z in (11, 12, 13, 14, 15, 16, 17, 18):
         assert cv_active_frozen_orbitals_for_atom(z) == 1
-        assert frozen_core_orbitals_for_atom(z) == (1 if z == 11 else 5)
+        assert frozen_core_orbitals_for_atom(z) == (1 if z <= 13 else 5)
+        assert frozen_core_spd_orbitals_for_atom(z) == (1 if z <= 13 else 5)
 
     # 19 <= Z <= 36 (Br): deep 1s2s2p = 5 pairs -> 0 for ECP10MDF (releasing 3s3p = 4 orbitals vs FC)
     assert cv_active_frozen_orbitals_for_atom(35, ecp_core_electrons=0) == 5
@@ -426,6 +428,9 @@ def test_cv_active_atom_table_and_resolution():
     assert frozen_core_spd_orbitals_for_atom(53, 0) == 23
     assert frozen_core_spd_orbitals_for_atom(8, 0) == 1
     assert frozen_core_spd_orbitals_for_atom(11, 0) == 1
+    assert frozen_core_spd_orbitals_for_atom(12, 0) == 1
+    assert frozen_core_spd_orbitals_for_atom(13, 0) == 1
+    assert frozen_core_spd_orbitals_for_atom(14, 0) == 5
     assert frozen_core_spd_orbitals_for_atom(17, 0) == 5
 
 
@@ -1271,7 +1276,7 @@ def test_naf_df_mp2_uses_independent_pyscf_frozen_lists():
     shell_library, one_library = f12_host_libraries()
     provider = MolecularFocalProvider(shell_library=shell_library, one_electron_library=one_library)
     actual = provider.delta_cv_mp2_energy(req, replace(req, correlation_space_id="frozen-core-spd"))
-    assert actual.frozen_core_definition_version == 2
+    assert actual.frozen_core_definition_version == 3
     assert actual.cv_frozen == (1, 1)
     assert actual.fc_frozen == (2, 2)
     assert actual.reference.frozen_frame is not None

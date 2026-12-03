@@ -252,7 +252,7 @@ def test_delta_sr_tracks_na_1s_and_the_iodine_core_on_both_references() -> None:
         _atoms(case), orbital, jk_fit, jk_fit, root_id="rhf",
         correlation_space="frozen-core-spd", forces=False,
     )
-    assert result.frozen_core_definition_version == 2
+    assert result.frozen_core_definition_version == 3
     for frame in (result.frozen_nr, result.frozen_sr):
         assert frame is not None
         assert frame.counts("frozen-core-spd") == (10, 10)

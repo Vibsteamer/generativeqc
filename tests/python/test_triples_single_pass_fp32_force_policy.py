@@ -307,7 +307,7 @@ def _composed(
         ),
         components,
         valence_correlation_space="all-active",
-        frozen_core_definition_version=2,
+        frozen_core_definition_version=3,
     )
 
 
@@ -648,7 +648,7 @@ def test_production_assembly_takes_the_composed_singlepoint_result(
         delta_sr_energy=-0.25,
         delta_sr_forces=delta_sr,
         delta_sr_correlation_space="all-active",
-        delta_sr_frozen_core_definition_version=2,
+        delta_sr_frozen_core_definition_version=3,
         require_production_defaults=False,
     )
     assert assembled.valence_energy_Eh == result.energy
@@ -903,7 +903,7 @@ def test_production_assembly_admits_single_pass_energy(
     assembled = assemble_production_focal_energy_and_forces(
         valence=FocalEnergyResult(
             -1.0, (energy_only,), {}, {}, valence_correlation_space="all-active",
-            frozen_core_definition_version=2,
+            frozen_core_definition_version=3,
         ),
         valence_correlation_space="all-active",
         require_production_defaults=False,
@@ -984,7 +984,7 @@ def test_production_assembly_requires_a_consistent_typed_valence_result() -> Non
             )
         )
     valence = _composed((component,), (1.0,))
-    with pytest.raises(ValueError, match="frozen-core definition version 2"):
+    with pytest.raises(ValueError, match="frozen-core definition version 3"):
         assemble_production_focal_energy_and_forces(
             valence=replace(valence, frozen_core_definition_version=1),
             require_production_defaults=False,
@@ -1013,12 +1013,12 @@ def test_production_assembly_requires_a_consistent_typed_valence_result() -> Non
         assemble_production_focal_energy_and_forces(
             valence=FocalEnergyResult(
                 -0.5, (part,), {}, {}, valence_correlation_space="all-active",
-                frozen_core_definition_version=2,
+                frozen_core_definition_version=3,
             ),
             valence_correlation_space="all-active",
             delta_cv_energy=-0.1,
             delta_cv_forces=np.zeros((3, 3)),
             delta_cv_valence_space="all-active",
-            delta_cv_frozen_core_definition_version=2,
+            delta_cv_frozen_core_definition_version=3,
             require_production_defaults=False,
         )

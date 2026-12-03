@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 DEFAULT_PRODUCTION_CORRELATION_SPACE = "frozen-core-spd"
 DEFAULT_PRODUCTION_F12_BETA_BY_CARDINAL: dict[int, float] = {2: 0.9, 3: 1.0, 4: 1.0}
 DEFAULT_FROZEN_CORE_MIN_SHELL_GAP_EH = 0.05
-FROZEN_CORE_DEFINITION_VERSION = 2
+FROZEN_CORE_DEFINITION_VERSION = 3
 _MIN_CORE_OVERLAP = 0.9
 DEFAULT_ATOMIC_CORE_MAX_BUDGET_BYTES = 4 << 30
 DEFAULT_ATOMIC_CORE_FALLBACK_BUDGET_BYTES = 1 << 30
@@ -174,11 +174,13 @@ def frozen_core_orbitals_for_atom(
 ) -> int:
     """Return the standard valence-correlation frozen spatial orbitals for one atom.
 
-    Follows Peterson/Hill cc-pVXZ-F12 and cc-pVXZ-PP-F12 / W1-P34 conventions:
+    Follows Peterson/Hill cc-pVXZ-F12 and cc-pVXZ-PP-F12 / W1-P34 conventions,
+    correlating shallow 2s2p semi-core shells on Na, Mg, Al:
     - H, He (Z <= 2): 0
     - Li..Ne (3 <= Z <= 10): 1s (1 orbital) minus ECP core pairs
-    - Na: 1s (1 orbital) minus ECP core pairs
-    - Mg..Ar (12 <= Z <= 18): 1s2s2p (5 orbitals) minus ECP core pairs
+    - Na, Mg, Al (11 <= Z <= 13): 1s (1 orbital) minus ECP core pairs
+      (correlating 2s2p shallow semi-core in the main valence space; Delta-CV vanishes)
+    - Si..Ar (14 <= Z <= 18): 1s2s2p (5 orbitals) minus ECP core pairs
     - K..Kr (19 <= Z <= 36): 1s2s2p3s3p (9 orbitals) minus ECP core pairs
       (for Br ECP10MDF with 10 ECP electrons = 5 pairs -> 4 frozen 3s3p orbitals,
        correlating 3d4s4p = 17 electrons)
@@ -193,7 +195,7 @@ def frozen_core_orbitals_for_atom(
     ecp_pairs = ecp_core_electrons // 2
     if atomic_number <= 2:
         total_core = 0
-    elif atomic_number <= 11:
+    elif atomic_number <= 13:
         total_core = 1
     elif atomic_number <= 18:
         total_core = 5
@@ -218,7 +220,9 @@ def frozen_core_spd_orbitals_for_atom(
     and freezes the complete outer-core (n-1)s(n-1)p(n-1)d shell on post-d p-block
     elements (Ga..Kr: 14 total -> 9 frozen for Br ECP10MDF, correlating 7 valence e-;
     In..Xe: 23 total -> 9 frozen for I ECP28MDF, correlating 7 valence e-).
-    Na freezes 1s and correlates 2s2p in both standard valence spaces.
+    Na, Mg, and Al (11 <= Z <= 13) freeze only 1s and correlate 2s2p shallow
+    semi-core electrons in both standard valence spaces, matching cv-active so
+    pure Na/Mg/Al/H systems have identically zero Delta-CV.
     The complete halogen (n-1)spd contribution enters additive Delta-CV.
     """
     if atomic_number < 1:
@@ -230,7 +234,7 @@ def frozen_core_spd_orbitals_for_atom(
     ecp_pairs = ecp_core_electrons // 2
     if atomic_number <= 2:
         total_core = 0
-    elif atomic_number <= 11:
+    elif atomic_number <= 13:
         total_core = 1
     elif atomic_number <= 18:
         total_core = 5

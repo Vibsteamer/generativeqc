@@ -365,7 +365,7 @@ def test_h5_validate_and_assemble_plan_a_recipe_and_reject_mismatches() -> None:
             ),
         ),
         valence_correlation_space="frozen-core-spd",
-        frozen_core_definition_version=2,
+        frozen_core_definition_version=3,
     )
     fake_cv = FocalDeltaCVResult(
         reference=None,  # type: ignore[arg-type]
@@ -383,7 +383,7 @@ def test_h5_validate_and_assemble_plan_a_recipe_and_reject_mismatches() -> None:
         delta_mp2_f12_Eh=-0.2,
         delta_forces=f_cv,
         fc_mode="frozen-core-spd",
-        frozen_core_definition_version=2,
+        frozen_core_definition_version=3,
     )
     fake_sr = DeltaSrResult(
         mode="dlu1e",
@@ -405,7 +405,7 @@ def test_h5_validate_and_assemble_plan_a_recipe_and_reject_mismatches() -> None:
         forces_mp2_sr=None,
         delta_forces_mp2=f_sr,
         timings_s={},
-        frozen_core_definition_version=2,
+        frozen_core_definition_version=3,
     )
     assembled = MolecularFocalProvider.assemble_production_energy_and_forces(
         valence=valence,
@@ -486,7 +486,7 @@ def test_h5_validate_and_assemble_plan_a_recipe_and_reject_mismatches() -> None:
         delta_mp2_f12_Eh=-0.2,
         delta_forces=None,
         fc_mode="frozen-core-spd",
-        frozen_core_definition_version=2,
+        frozen_core_definition_version=3,
     )
     with pytest.raises(ValueError, match="Delta-CV forces"):
         assemble_production_focal_energy_and_forces(
