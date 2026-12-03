@@ -2073,14 +2073,20 @@ class MolecularFocalProvider:
                         "inverse_cholesky" if role == "f12_fit" and not ordinary else "symmetric"
                     ),
                 )
-            except RuntimeError:
-                if not ordinary:
+            except RuntimeError as exc:
+                msg = str(exc)
+                if (
+                    not ordinary
+                    and "full-rank branch lost" not in msg
+                    and "near cutoff" not in msg
+                ):
                     raise
-                # Diffuse core-valence RI bases (e.g. aug-cc-pwCVTZ-RIFIT on Al, P, S, or
-                # ionic pairs) can remain strictly SPD at min/max ~ 1e-11..9.9e-11 where
-                # symmetric eigendecomposition loses FP64 accuracy (~1e-6). Inverse Cholesky
-                # (L^{-1}) preserves W M W^T = I to ~1e-9 while keeping every downstream
-                # DF-MP2 energy, CPHF, and nuclear gradient contraction gauge-invariant.
+                # Diffuse core-valence / F12 RI bases (e.g. Al aug-cc-pwCVTZ-RIFIT or
+                # Na cc-pCVTZ-F12-RIFIT paired with aug-cc-pV{T,Q}Z-RIFIT) can remain
+                # strictly SPD at min/max ~ 1e-11..9.9e-11 where symmetric eigendecomposition
+                # loses FP64 accuracy (~1e-6). Inverse Cholesky (L^{-1}) preserves
+                # W M W^T = I to ~1e-9 while keeping all downstream energy, CPHF, and
+                # nuclear gradient contractions gauge-invariant.
                 whitener, metric_diagnostics = metric_whitener(
                     m,
                     self.metric_library,

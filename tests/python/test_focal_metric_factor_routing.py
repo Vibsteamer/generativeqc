@@ -184,6 +184,16 @@ def test_ordinary_panel_ill_conditioned_retry_uses_inverse_cholesky(
     assert panel.metric_diagnostics["factorization"] == "inverse_cholesky"
     np.testing.assert_allclose(panel.whitener @ m_ill @ panel.whitener.T, np.eye(3), atol=1e-7, rtol=0)
 
+    # Also verify f12_fit panel retries at cutoff=1e-12 with inverse_cholesky (e.g. Na cc-pCVTZ-F12-RIFIT)
+    calls.clear()
+    panel_f12 = provider._panel(req, "f12_fit", orbital_only=False)
+    assert calls == [
+        {"cutoff": 1e-10, "factorization": "inverse_cholesky"},
+        {"cutoff": 1e-12, "factorization": "inverse_cholesky"},
+    ]
+    assert panel_f12.metric_diagnostics["factorization"] == "inverse_cholesky"
+    np.testing.assert_allclose(panel_f12.whitener @ m_ill @ panel_f12.whitener.T, np.eye(3), atol=1e-7, rtol=0)
+
     # Verify fail-closed rejection if the retry whitener violates the 2e-7 identity tolerance
     def bad_retry(
         m: np.ndarray,
