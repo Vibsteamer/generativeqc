@@ -109,10 +109,10 @@ def _triples_execution_telemetry(
     else:
         # The original ten-slot spin-blocked engine counted only forward FP32.
         # Its host forward GEMMs round both inputs and output around a double GEMM.
-        if slots.size == 12 and not np.isnan(slots[10:]).all():
+        if slots.size >= 12 and not np.isnan(slots[10:12]).all():
             (nreverse,) = _counts(slots[10:11])
             (split,) = _flags(slots[11:12])
-        elif slots.size in (10, 12) and schedule is None:
+        elif slots.size >= 10 and schedule is None:
             nreverse, split = 0, False
         else:
             raise RuntimeError("Native spin-blocked triples v2 lacks split3 execution telemetry")

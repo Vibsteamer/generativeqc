@@ -238,3 +238,19 @@ def test_auxiliary_h_shell_l5_admitted_across_cuda_df_consumers() -> None:
                 assert rep["eligible"] is True, (consumer, op, order, rep)
                 assert rep["max_angular_momentum"] == 5
                 assert rep["max_supported_angular_momentum"] == 5
+
+
+def test_spin_blocked_uhf_triples_16_slot_telemetry_decoding() -> None:
+    from generativeqc._f12_focal_ucc_triples import _triples_execution_telemetry
+
+    # 16-slot UHF triples v2 buffer: slots 0..9 standard, 10..11 split3/reverse, 12..15 T1/D1/maxT1/maxT2
+    slots = np.array(
+        [0.0, 0.0, 0.0, 42.0, 0.5, 0.8, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.015, 0.032, 0.02, 0.05],
+        dtype=np.float64,
+    )
+    tel = _triples_execution_telemetry(
+        slots, forces=False, fp32_requested=False, spatial_cuda=False, cpu=False, schedule=None
+    )
+    assert tel["w_precision_schedule"] == "fp64"
+    assert tel["triples_fp64_gemms"] == 42
+
